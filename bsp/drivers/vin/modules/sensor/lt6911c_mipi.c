@@ -939,10 +939,8 @@ static int sensor_det_init(struct v4l2_subdev *sd)
 	sensor_indet->power_gpio.gpio = of_get_named_gpio(np, power_gpio_name, 0);
 #endif
 	sensor_dbg("get form %s gpio is %d\n", power_gpio_name, sensor_indet->power_gpio.gpio);
-	if (!gpio_is_valid(sensor_indet->power_gpio.gpio)) {
-		sensor_err("fetch %s from device_tree failed\n", power_gpio_name);
-		return -ENODEV;
-	} else {
+	/* The Avaota adapter has a fixed supply, so this GPIO is optional. */
+	if (gpio_is_valid(sensor_indet->power_gpio.gpio)) {
 		ret = gpio_request(sensor_indet->power_gpio.gpio, NULL);
 		if (ret < 0) {
 			sensor_err("request %s fail!\n", power_gpio_name);
@@ -958,8 +956,7 @@ static int sensor_det_init(struct v4l2_subdev *sd)
 #endif
 	sensor_dbg("get form %s gpio is %d\n", power_switch_gpio_name, power_switch_gpio.gpio);
 	if (!gpio_is_valid(power_switch_gpio.gpio)) {
-		sensor_err("fetch %s from device_tree failed, maybe not necessary\n", power_switch_gpio_name);
-		//return -ENODEV;
+		/* Fixed adapter power does not need a second enable GPIO. */
 	} else {
 		ret = gpio_request(power_switch_gpio.gpio, NULL);
 		if (ret < 0) {
@@ -975,10 +972,8 @@ static int sensor_det_init(struct v4l2_subdev *sd)
 	sensor_indet->reset_gpio.gpio = of_get_named_gpio(np, reset_gpio_name, 0);
 #endif
 	sensor_dbg("get form %s gpio is %d\n", reset_gpio_name, sensor_indet->reset_gpio.gpio);
-	if (!gpio_is_valid(sensor_indet->reset_gpio.gpio)) {
-		sensor_err("fetch %s from device_tree failed\n", reset_gpio_name);
-		return -ENODEV;
-	} else {
+	/* The adapter ties RSTN high; only pulse it when wired. */
+	if (gpio_is_valid(sensor_indet->reset_gpio.gpio)) {
 		ret = gpio_request(sensor_indet->reset_gpio.gpio, NULL);
 		if (ret < 0) {
 			sensor_err("request %s fail!\n", reset_gpio_name);
@@ -1030,7 +1025,7 @@ static void sensor_det_exit(struct v4l2_subdev *sd)
 	cancel_delayed_work_sync(&sensor_indet->sensor_work);
 	if (sensor_indet->hotplug_det_irq > 0) {
 		disable_irq(sensor_indet->hotplug_det_irq);
-		free_irq(sensor_indet->hotplug_det_irq, NULL);
+		free_irq(sensor_indet->hotplug_det_irq, sd);
 	}
 
 	if (sensor_indet->hotplug_det_gpio.gpio > 0)

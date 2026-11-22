@@ -97,7 +97,7 @@ CONFIG_RWNX_MON_DATA =y
 
 # extra DEBUG config
 CONFIG_RWNX_SW_PROFILING ?= n
-CONFIG_RWNX_DBG ?= y
+CONFIG_RWNX_DBG ?= n
 
 # config for usb interface
 ifeq ($(CONFIG_USB_SUPPORT),y)

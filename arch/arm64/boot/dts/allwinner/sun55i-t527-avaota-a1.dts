@@ -221,7 +221,7 @@
 
 	backlight0: backlight0 {
 		compatible = "pwm-backlight";
-		status = "okay";
+		status = "disabled";
 		brightness-levels = <
 			  0   1   2   3   4   5   6   7
 			  8   9  10  11  12  13  14  15
@@ -300,10 +300,9 @@
 		enable-gpios = <&pio PI 5 GPIO_ACTIVE_HIGH>;
 		pwms = <&pwm0 5 5000000 0>;
 	};
-	lvds_panel: lvds_panel@0 {
+	lvds_panel: lvds_panel {
 		compatible = "sunxi-lvds";
-		status = "okay";
-		reg = <0>;
+		status = "disabled";
 		power0-supply = <&reg_cldo3>;
 		power1-supply = <&reg_dcdc4>;
 		power2-supply = <&reg_cldo1>;
@@ -329,10 +328,9 @@
 			};
 		};
 	};
-	rgb_panel1: rgb_panel@1 {
+	rgb_panel1: rgb_panel {
 		compatible = "sunxi-rgb";
 		status = "disabled";
-		reg = <0>;
 		power0-supply = <&reg_cldo3>;
 		power1-supply = <&reg_dcdc4>;
 		power2-supply = <&reg_cldo1>;
@@ -390,6 +388,8 @@
 	pinctrl-names = "active","sleep";
 	ports {
 		port@1 {
+			#address-cells = <1>;
+			#size-cells = <0>;
 			reg = <1>;
 			rgb1_panel_out: endpoint@0 {
 				reg = <0>;
@@ -399,13 +399,15 @@
 	};
 };
 &lvds0 {
-	status = "okay";
+	status = "disabled";
 //	dual-channel = <0>;
 	pinctrl-0 = <&lvds0_pins_a>;
 	pinctrl-1 = <&lvds0_pins_b>;
 	pinctrl-names = "active","sleep";
 	ports {
 		port@1 {
+			#address-cells = <1>;
+			#size-cells = <0>;
 			reg = <1>;
 			lvds_panel_out: endpoint@0 {
 				reg = <0>;
@@ -551,23 +553,13 @@
 
 &pio {
 	vcc-pg-supply = <&reg_pio1_8>;
-	vcc-pf-supply = <&reg_pio1_8>;
+	vcc-pf-supply = <&reg_pio3_3>;
 	vcc-pfo-supply = <&reg_pio3_3>;
 	vcc-pd-supply = <&reg_dcdc4>;
 	vcc-pe-supply = <&reg_pio1_8>;
 	vcc-pi-supply = <&reg_dcdc4>;
 	vcc-pj-supply = <&reg_dcdc4>;
 	vcc-pk-supply = <&reg_dcdc4>;
-	uart0_pins_a: uart0_pins@0 {
-		pins = "", "";
-		function = "uart0";
-	};
-
-	uart0_pins_b: uart0_pins@1 {
-		pins = "", "";
-		function = "gpio_in";
-	};
-
 	uart2_pins_a: uart2_pins@0 {
 		pins = "PB0", "PB1";
 		function = "uart2";
@@ -1108,9 +1100,6 @@
 };
 
 &uart0 {
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&uart0_pins_a>;
-	pinctrl-1 = <&uart0_pins_b>;
 	uart-supply = <&reg_cldo3>;
 	status = "okay";
 };
@@ -1191,6 +1180,7 @@
 	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&irrx_pins_default>;
 	pinctrl-1 = <&irrx_pins_sleep>;
+	ir_protocol_used = <0>; /* NEC */
 	status = "okay";
 };
 
@@ -1392,7 +1382,7 @@
 		pinctrl-names = "default","sleep";
 		pinctrl-0 = <&ncsi_bt1120_pins_a>;
 		pinctrl-1 = <&ncsi_bt1120_pins_b>;
-		status = "okay";
+		status = "disabled";
 	};
 
 	tdm0:tdm@5908000 {
@@ -1514,20 +1504,24 @@
 		status = "disabled";
 	};
 
+	sensor_detect: sensor_detect@2108200 {
+		lontium,refclk-frequency = <24000000>;
+		hotplug_gpios = <&pio PE 15 GPIO_ACTIVE_HIGH>;
+		/* The LT6911C reset is held high by the adapter board. */
+	};
+
 	sensor0:sensor@5812000 {
 		device_type = "sensor0";
-		sensor0_mname = "tp2815_mipi";
-		sensor0_twi_cci_id = <2>;
-		sensor0_twi_addr = <0x88>;
+		sensor0_mname = "lt6911c_mipi";
+		sensor0_twi_cci_id = <3>;
+		sensor0_twi_addr = <0x56>;
 		sensor0_mclk_id = <0>;
-		sensor0_pos = "rear";
+		sensor0_pos = "external";
 		sensor0_isp_used = <0>;
 		sensor0_fmt = <0>;
 		sensor0_stby_mode = <0>;
 		sensor0_vflip = <0>;
 		sensor0_hflip = <0>;
-		sensor0_cameravdd-supply = <>;
-		sensor0_cameravdd_vol = <>;
 		sensor0_iovdd-supply = <>;
 		sensor0_iovdd_vol = <>;
 		sensor0_avdd-supply = <>;
@@ -1535,8 +1529,9 @@
 		sensor0_dvdd-supply = <>;
 		sensor0_dvdd_vol = <>;
 		sensor0_power_en = <>;
-		sensor0_reset = <&pio PK 11 GPIO_ACTIVE_LOW>;
+		sensor0_reset = <>;
 		sensor0_pwdn = <>;
+		sensor0_detect = <>;
 		status = "okay";
 	};
 
@@ -1561,13 +1556,13 @@
 		sensor1_power_en = <>;
 		sensor1_reset = <&pio PK 10 GPIO_ACTIVE_LOW>;
 		sensor1_pwdn = <>;
-		status = "okay";
+		status = "disabled";
 	};
 
 	vinc00:vinc@5830000 {
 		vinc0_csi_sel = <0>;
 		vinc0_mipi_sel = <0>;
-		vinc0_isp_sel = <4>;
+		vinc0_isp_sel = <0>;
 		vinc0_isp_tx_ch = <0>;
 		vinc0_tdm_rx_sel = <0>;
 		vinc0_rear_sensor_sel = <0>;
@@ -1628,7 +1623,7 @@
 		vinc4_sensor_list = <0>;
 		device_id = <4>;
 		work_mode = <0x0>;
-		status = "okay";
+		status = "disabled";
 	};
 
 	vinc11:vinc@5830ffc {
@@ -2340,21 +2335,15 @@
 	cd-set-debounce = <0x1>;
 	cd-used-24M;
 	cap-sd-highspeed;
-	sd-uhs-sdr50;
-	sd-uhs-ddr50;
-	sd-uhs-sdr104;
 	no-sdio;
 	no-mmc;
 	sunxi-power-save-mode;
-	/*sunxi-dis-signal-vol-sw;*/
-	max-frequency = <150000000>;
+	/* The SD slot has no configured 1.8 V signalling rail. */
+	sunxi-dis-signal-vol-sw;
+	max-frequency = <50000000>;
 	ctl-spec-caps = <0x408>;
 	sunxi-dly-208M  = <0xff 1 0xff 0xff 0xff 0xff>;
-	/*vmmc-supply = <&reg_cldo3>;*/
-	/*vqmmc33sw-supply = <&reg_cldo3>;*/
-	/*vdmmc33sw-supply = <&reg_cldo3>;*/
-	/*vqmmc18sw-supply = <&reg_bldo1>;*/
-	/*vdmmc18sw-supply = <&reg_bldo1>;*/
+	vmmc-supply = <&reg_cldo3>;
 	status = "okay";
 };
 
@@ -2402,10 +2391,6 @@
 
 &rfkill {
 	compatible = "allwinner,sunxi-rfkill";
-	chip_en;
-	power_en;
-	pinctrl-0;
-	pinctrl-names;
 	status = "okay";
 
 	/* wlan session */
@@ -2501,17 +2486,20 @@
 };
 
 &ehci1 {
+	drvvbus-supply = <&reg_usb1_vbus>;
 	phy_range = <0x153>;
 	status = "okay";
 };
 
 &ohci1 {
+	drvvbus-supply = <&reg_usb1_vbus>;
 	phy_range = <0x153>;
 	status = "okay";
 };
 
 &usbc2 {
 	device_type = "usbc2";
+	drvvbus-supply = <&reg_usb1_vbus>;
 	status = "okay";
 };
 
@@ -2544,7 +2532,7 @@
 	sunxi,spi-num-cs = <1>;
 	sunxi,spi-bus-mode = <SUNXI_SPI_BUS_NOR>;
 	sunxi,spi-cs-mode = <SUNXI_SPI_CS_SOFT>;
-	status = "okay";
+	status = "disabled";
 
 	spi_board0 {
 		device_type = "spi_board0";
@@ -2564,33 +2552,34 @@
 		reg = <0x0>;
 		spi-rx-bus-width=<0x04>;
 		spi-tx-bus-width=<0x04>;
-		status="okay";
+		status="disabled";
 	};
 };
 
 &r_spi0 {
-    pinctrl-0 = <&s_spi0_pins_default>;
-    pinctrl-1 = <&s_spi0_pins_sleep>;
-    pinctrl-names = "default", "sleep";
-    sunxi,spi-bus-mode = <SUNXI_SPI_BUS_MASTER>;
-    sunxi,spi-cs-mode = <SUNXI_SPI_CS_AUTO>;
-	clock-frequency = <100000000>;
-    status = "okay";
+	pinctrl-0 = <&s_spi0_pins_default>;
+	pinctrl-1 = <&s_spi0_pins_sleep>;
+	pinctrl-names = "default", "sleep";
+	sunxi,spi-bus-mode = <SUNXI_SPI_BUS_MASTER>;
+	sunxi,spi-cs-mode = <SUNXI_SPI_CS_AUTO>;
+	spi-supply = <&reg_dcdc4>;
+	clock-frequency = <20000000>;
+	status = "okay";
 
-    st7789v@0 {
-        status = "okay";
-        compatible = "sitronix,st7789v";
-        reg = <0>;
-        spi-max-frequency = <75000000>;
-        rotate = <90>;
-        rgb;
-        fps = <30>;
-        buswidth = <8>;
-        reset = <&r_pio PL 9 GPIO_ACTIVE_LOW>;
-        dc = <&r_pio PL 13 GPIO_ACTIVE_LOW>;
-		led = <&r_pio PL 8 GPIO_ACTIVE_HIGH>;
-        debug = <1>;
-    };
+	display@0 {
+		status = "okay";
+		compatible = "avaota,a1-tft114";
+		reg = <0>;
+		spi-max-frequency = <20000000>;
+		rotate = <0>;
+		fps = <10>;
+		buswidth = <8>;
+		reset-gpios = <&r_pio PL 9 GPIO_ACTIVE_HIGH>;
+		dc-gpios = <&r_pio PL 13 GPIO_ACTIVE_HIGH>;
+		led-gpios = <&r_pio PL 8 GPIO_ACTIVE_HIGH>;
+		avaota,x-offset = <40>;
+		avaota,y-offset = <52>;
+	};
 };
 
 
@@ -2659,6 +2648,8 @@
 
 &codec_mach {
 	soundcard-mach,jack-support = <1>;
+	soundcard-mach,widgets = "Headphone", "HP Jack",
+				 "Microphone", "HS MIC Jack";
 	status = "okay";
 	soundcard-mach,cpu {
 		sound-dai = <&codec_plat>;

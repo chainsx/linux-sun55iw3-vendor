@@ -172,6 +172,14 @@ config FB_TFT_ST7789V
 
 	  Say Y if you have such a display that utilizes this controller.
 
+config FB_TFT_AVAOTA_ST7789V3
+	tristate "Avaota A1 onboard ST7789V3 240x135 SPI display"
+	depends on FB_TFT
+	help
+	  Framebuffer support for the Avaota A1 onboard 1.14 inch display,
+	  using the board-specific initialization and visible RAM window.
+	  The framebuffer is fixed at 240x135 RGB565 in landscape orientation.
+
 config FB_TFT_TINYLCD
 	tristate "FB driver for tinylcd.com display"
 	depends on FB_TFT
