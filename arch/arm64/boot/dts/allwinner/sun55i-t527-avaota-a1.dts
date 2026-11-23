@@ -1506,6 +1506,7 @@
 
 	sensor_detect: sensor_detect@2108200 {
 		lontium,refclk-frequency = <24000000>;
+		lontium,reset-tied-high;
 		hotplug_gpios = <&pio PE 15 GPIO_ACTIVE_HIGH>;
 		/* The LT6911C reset is held high by the adapter board. */
 	};
@@ -2444,13 +2445,10 @@
  */
 &usbc0 {
 	device_type = "usbc0";
-	usb_port_type = <0x2>;
-	usb_detect_type = <0x1>;
+	/* The USB-C port is wired for the peripheral role. */
+	usb_port_type = <0x0>;
+	usb_detect_type = <0x0>;
 	usb_detect_mode = <0x0>;
-	usb_id_gpio = <>;
-	usb_det_vbus_gpio = <&pio PI 13 GPIO_ACTIVE_HIGH>;
-	enable-active-high;
-	detvbus_io-supply = <&reg_bldo1>;
 	usb_regulator_io = "nocare";
 	usb_wakeup_suspend = <0>;
 	usb_luns = <3>;

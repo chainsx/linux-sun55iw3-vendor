@@ -13,6 +13,8 @@
  */
 #include "../../utility/vin_log.h"
 #include <linux/init.h>
+#include <linux/gpio.h>
+#include <linux/of_gpio.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
@@ -33,9 +35,7 @@ MODULE_DESCRIPTION("A low-level driver for lt6911c mipi chip for TVI sensor");
 MODULE_LICENSE("GPL");
 MODULE_VERSION("1.0.0");
 
-static char dev_info[128] = "s:0-w:0-h:0-fps:0-r:0"; //state-width-height-fps-rate
-module_param_string(dev_info, dev_info, sizeof(dev_info), S_IRUGO | S_IWUSR);
-
+/*define module timing*/
 #define MCLK              (27*1000*1000)
 #define V4L2_IDENT_SENSOR  0x1605
 
@@ -47,11 +47,54 @@ module_param_string(dev_info, dev_info, sizeof(dev_info), S_IRUGO | S_IWUSR);
 /*static struct delayed_work sensor_s_ae_ratio_work;*/
 static bool restart;
 
-struct gpio_config power_switch_gpio;
+/* Keep device-local detection state without changing the shared VIN ABI. */
+struct lt6911_state {
+ struct sensor_info info;
+ struct mutex io_lock;
+ bool reset_fixed;
+ int power_switch;
+ u32 refclk_hz;
+ int input_error;
+ bool stopping;
+ bool irq_requested;
+ bool streaming; /* protected by io_lock */
+ atomic_t irq_pending;
+ unsigned long probe_after;
+ int pending_error;
+ u32 pending_width, pending_height, pending_fps;
+ unsigned int pending_count;
+ unsigned int settle_attempts;
+ unsigned long burst_deadline;
+ bool probing; /* protected by detect_lock */
+ unsigned int probe_count, probe_failures;
+ atomic_t irq_count;
+ struct v4l2_dv_timings last_sample;
+ int last_read_error;
+};
+static struct lt6911_state *lt_state(struct sensor_info *info)
+{
+ return container_of(info, struct lt6911_state, info);
+}
+/* Transitional boot option for a board whose installed DT still names RESET. */
+static bool reset_tied_high;
+module_param(reset_tied_high, bool, 0444);
+MODULE_PARM_DESC(reset_tied_high, "RESET is externally held high; never drive reset GPIO");
+static bool lt_reset_tied_high(struct v4l2_subdev *sd)
+{
+ return reset_tied_high || lt_state(to_state(sd))->reset_fixed;
+}
+
+/* Avoid reprogramming timing meters while valid frames are streaming. */
+static unsigned int poll_interval_ms = 10000;
+module_param(poll_interval_ms, uint, 0644);
+MODULE_PARM_DESC(poll_interval_ms, "Unlocked recovery / streaming watchdog interval, 500..60000 ms");
+
+static unsigned int refclk_hz = 27000000;
+module_param(refclk_hz, uint, 0444);
+MODULE_PARM_DESC(refclk_hz, "Module reference crystal frequency in Hz (24 or 27 MHz)");
 
 #define SENSOR_NAME "lt6911c_mipi"
 
-/*define module timing*/
 static const struct v4l2_dv_timings_cap lt6911c_timings_cap = {
 	.type = V4L2_DV_BT_656_1120,
 	.reserved = { 0 },
@@ -66,8 +109,6 @@ static const struct v4l2_dv_timings_cap lt6911c_timings_cap = {
 			V4L2_DV_BT_CAP_CUSTOM)    /* capabilities */
 };
 
-static enum hotplut_state hotplut_status;
-
 /*
  * The default register settings
  *
@@ -75,15 +116,12 @@ static enum hotplut_state hotplut_status;
 static struct regval_list sensor_default_regs[] = {
 };
 
-static void sensor_ii2_en(struct v4l2_subdev *sd, unsigned int en)
+static int sensor_ii2_en(struct v4l2_subdev *sd, unsigned int en)
 {
-	if (en) {
-		sensor_write(sd, 0xff, 0x80);
-		sensor_write(sd, 0xee, 0x01); /* iic en */
-	} else {
-		sensor_write(sd, 0xff, 0x80);
-		sensor_write(sd, 0xee, 0x00); /* iic disable */
-	}
+	int ret = sensor_write(sd, 0xff, 0x80);
+	if (ret < 0)
+		return ret;
+	return sensor_write(sd, 0xee, en ? 0x01 : 0x00);
 }
 
 static int sensor_g_exp(struct v4l2_subdev *sd, __s32 *value)
@@ -150,6 +188,7 @@ static int sensor_power(struct v4l2_subdev *sd, int on)
 
 		break;
 	case PWR_ON:
+		if (lt_reset_tied_high(sd)) break;
 		sensor_dbg("PWR_ON!\n");
 		cci_lock(sd);
 
@@ -161,6 +200,7 @@ static int sensor_power(struct v4l2_subdev *sd, int on)
 
 		break;
 	case PWR_OFF:
+		if (lt_reset_tied_high(sd)) break;
 		sensor_dbg("PWR_OFF1123\n");
 		cci_lock(sd);
 
@@ -179,6 +219,7 @@ static int sensor_power(struct v4l2_subdev *sd, int on)
 
 static int sensor_reset(struct v4l2_subdev *sd, u32 val)
 {
+	if (lt_reset_tied_high(sd)) return 0;
 	switch (val) {
 	case 0:
 		vin_gpio_write(sd, RESET, CSI_GPIO_LOW);//HIGH
@@ -197,31 +238,28 @@ static int sensor_reset(struct v4l2_subdev *sd, u32 val)
 
 static int sensor_detect(struct v4l2_subdev *sd)
 {
-	data_type rdval = 0;
-	unsigned int SENSOR_ID = 0;
-	int cnt = 0;
-
-	sensor_ii2_en(sd, 1);
-
-	sensor_write(sd, 0xff, 0xa0); /* FF save Bank addr */
-	sensor_read(sd, 0x00, &rdval);
-	SENSOR_ID |= (rdval << 8);
-	sensor_read(sd, 0x01, &rdval);
-	SENSOR_ID |= (rdval);
-	pr_err("V4L2_IDENT_SENSOR = 0x%x\n", SENSOR_ID);
-
-	while ((SENSOR_ID != V4L2_IDENT_SENSOR) && (cnt < 5)) {
-		sensor_read(sd, 0x00, &rdval);
-		SENSOR_ID |= (rdval << 8);
-		sensor_read(sd, 0x01, &rdval);
-		SENSOR_ID |= (rdval);
-		sensor_print("retry = %d, V4L2_IDENT_SENSOR = %x\n", cnt, SENSOR_ID);
-		cnt++;
-	}
-
-	sensor_ii2_en(sd, 0);
-
-	return 0;
+ struct sensor_info *info = to_state(sd);
+ data_type hi = 0, lo = 0;
+ int ret = -ENODEV, restore_ret, i;
+ mutex_lock(&lt_state(info)->io_lock);
+ ret = sensor_ii2_en(sd, 1);
+ if (ret < 0) goto done;
+ for (i = 0; i < 5; ++i) {
+  ret = sensor_write(sd, 0xff, 0xa0);
+  if (!ret) ret = sensor_read(sd, 0x00, &hi);
+  if (!ret) ret = sensor_read(sd, 0x01, &lo);
+  if (!ret && ((hi << 8) | lo) == V4L2_IDENT_SENSOR) break;
+  if (!ret) ret = -ENODEV;
+  usleep_range(10000, 12000);
+ }
+done:
+ restore_ret = sensor_ii2_en(sd, 0);
+ if (restore_ret < 0) {
+  sensor_err("failed to disable external I2C access: %d\n", restore_ret);
+  if (!ret) ret = restore_ret;
+ }
+ mutex_unlock(&lt_state(info)->io_lock);
+ return ret;
 }
 
 static unsigned int fps_calc(const struct v4l2_bt_timings *t)
@@ -270,55 +308,87 @@ static int lt6911c_get_detected_timings(struct v4l2_subdev *sd, struct v4l2_dv_t
 	u32 hact, vact, htotal, vtotal;
 	u32 hbp, hs, hfp, vbp, vs, vfp;
 	u32 pixel_clock, halt_pix_clk, fps;
+	int ret, restore_ret;
 	data_type clk_h = 0, clk_m = 0, clk_l = 0;
 	data_type value = 0, val_h = 0, val_l = 0;
 
 	memset(timings, 0, sizeof(struct v4l2_dv_timings));
 
-	sensor_ii2_en(sd, 1);
+	ret = sensor_write(sd, 0xff, 0x80);
+	if (ret < 0) goto read_error;
+	ret = sensor_write(sd, 0xee, 0x01);
+	if (ret < 0) goto read_error;
 
-	sensor_write(sd, 0xff, 0xa0);
-	sensor_write(sd, 0x34, 0x21);
+	ret = sensor_write(sd, 0xff, 0xa0);
+	if (ret < 0) goto read_error;
+	ret = sensor_write(sd, 0x34, 0x21);
+	if (ret < 0) goto read_error;
 	usleep_range(10000, 10100);
-	sensor_write(sd, 0xff, 0xb8);
-	sensor_read(sd, 0xb1, &clk_h);
-	sensor_read(sd, 0xb2, &clk_m);
-	sensor_read(sd, 0xb3, &clk_l);
+	ret = sensor_write(sd, 0xff, 0xb8);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0xb1, &clk_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0xb2, &clk_m);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0xb3, &clk_l);
+	if (ret < 0) goto read_error;
 	halt_pix_clk = (((clk_h & 0xf) << 16) | (clk_m << 8) | clk_l);
-	pixel_clock = halt_pix_clk * 2 * 1000;
+	/* The frequency meter is scaled to a 27 MHz reference by the legacy driver. */
+	pixel_clock = div_u64((u64)halt_pix_clk * 2000 * lt_state(to_state(sd))->refclk_hz,
+			      27000000);
 
-	sensor_write(sd, 0xff, 0xd2);
-	sensor_write(sd, 0x83, 0x11);
+	ret = sensor_write(sd, 0xff, 0xd2);
+	if (ret < 0) goto read_error;
+	ret = sensor_write(sd, 0x83, 0x11);
+	if (ret < 0) goto read_error;
 	usleep_range(10000, 10100);
-	sensor_read(sd, 0x89, &val_h);
-	sensor_read(sd, 0x8a, &val_l);
+	ret = sensor_read(sd, 0x89, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x8a, &val_l);
+	if (ret < 0) goto read_error;
 	htotal = ((val_h << 8) | val_l) * 2;
-	sensor_read(sd, 0x9e, &val_h);
-	sensor_read(sd, 0x9f, &val_l);
+	ret = sensor_read(sd, 0x9e, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x9f, &val_l);
+	if (ret < 0) goto read_error;
 	vtotal = (val_h << 8) | val_l;
-	sensor_read(sd, 0x8b, &val_h);
-	sensor_read(sd, 0x8c, &val_l);
+	ret = sensor_read(sd, 0x8b, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x8c, &val_l);
+	if (ret < 0) goto read_error;
 	hact = ((val_h << 8) | val_l) * 2;
-	sensor_read(sd, 0x96, &val_h);
-	sensor_read(sd, 0x97, &val_l);
+	ret = sensor_read(sd, 0x96, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x97, &val_l);
+	if (ret < 0) goto read_error;
 	vact = (val_h << 8) | val_l;
-	sensor_read(sd, 0x94, &val_h);
-	sensor_read(sd, 0x95, &val_l);
+	ret = sensor_read(sd, 0x94, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x95, &val_l);
+	if (ret < 0) goto read_error;
 	hs = ((val_h << 8) | val_l) * 2;
-	sensor_read(sd, 0x86, &value);
+	ret = sensor_read(sd, 0x86, &value);
+	if (ret < 0) goto read_error;
 	vs = value;
-	sensor_read(sd, 0x9c, &val_h);
-	sensor_read(sd, 0x9d, &val_l);
+	ret = sensor_read(sd, 0x9c, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x9d, &val_l);
+	if (ret < 0) goto read_error;
 	hfp = ((val_h << 8) | val_l) * 2;
-	sensor_read(sd, 0x88, &value);
+	ret = sensor_read(sd, 0x88, &value);
+	if (ret < 0) goto read_error;
 	vfp = value;
-	sensor_read(sd, 0x98, &val_h);
-	sensor_read(sd, 0x99, &val_l);
+	ret = sensor_read(sd, 0x98, &val_h);
+	if (ret < 0) goto read_error;
+	ret = sensor_read(sd, 0x99, &val_l);
+	if (ret < 0) goto read_error;
 	hbp = ((val_h << 8) | val_l) * 2;
-	sensor_read(sd, 0x87, &value);
+	ret = sensor_read(sd, 0x87, &value);
+	if (ret < 0) goto read_error;
 	vbp = value;
 
-	sensor_ii2_en(sd, 0);
+	ret = sensor_ii2_en(sd, 0);
+	if (ret < 0) goto read_error;
 
 	timings->type = V4L2_DV_BT_656_1120;
 	bt->interlaced = V4L2_DV_PROGRESSIVE;
@@ -333,48 +403,21 @@ static int lt6911c_get_detected_timings(struct v4l2_subdev *sd, struct v4l2_dv_t
 	bt->vbackporch = vbp;
 	fps = fps_calc(bt);
 
-	sensor_print("act:%dx%d, total:%dx%d, pixclk:%d, fps:%d\n",
+	sensor_dbg("act:%dx%d, total:%dx%d, pixclk:%d, fps:%d\n",
 			hact, vact, htotal, vtotal, pixel_clock, fps);
-	sensor_print("hfp:%d, hs:%d, hbp:%d, vfp:%d, vs:%d, vbp:%d\n",
+	sensor_dbg("hfp:%d, hs:%d, hbp:%d, vfp:%d, vs:%d, vbp:%d\n",
 			hfp, hs, hbp, vfp, vs, vbp);
 
-#if VIN_FALSE
-	sensor_ii2_en(sd, 1);
-
-	sensor_write(sd, 0xff, 0xd8);
-	sensor_write(sd, 0x55, 0x80);
-	sensor_write(sd, 0x52, 0x00); // DPCD addr[19:16]
-	sensor_write(sd, 0x51, 0x01); // DPCD addr[15:8]
-	sensor_write(sd, 0x50, 0x01); // DPCD addr[7:0]
-	sensor_read(sd, 0x54, &value);  // DPCD 00101h read DP lane count 84
-
-	sensor_ii2_en(sd, 0);
-
-	vin_print("DP lane count is 0x%x(0x81=1lane 0x82=2lane 0x84=4lane)\n", value);
-#endif
 	return 0;
+read_error:
+	/* Retry restoring the gate even if the original transfer failed. */
+	restore_ret = sensor_ii2_en(sd, 0);
+	if (restore_ret < 0)
+		sensor_err("failed to disable external I2C access: %d\n", restore_ret);
+	memset(timings, 0, sizeof(*timings));
+	return ret;
 }
 
-static int lt6911c_get_audio_sampling_rate(struct v4l2_subdev *sd, int *fs_value)
-{
-	data_type rate = 0;
-
-	sensor_ii2_en(sd, 1);
-	sensor_write(sd, 0xff, 0xd1);
-	sensor_read(sd, 0x55, &rate);
-	sensor_ii2_en(sd, 0);
-
-	if (rate == 44)
-		*fs_value = 44100;
-	else if (rate == 47)
-		*fs_value = 48000;
-	else
-		*fs_value = 1000 * rate;
-
-	sensor_print("read 0x55 reg, val: %d, audio sample rate: %d Hz\n", rate, *fs_value);
-
-	return 0;
-}
 
 static long sensor_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
@@ -497,11 +540,9 @@ static int sensor_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 				struct v4l2_mbus_config *cfg)
 {
 	cfg->type = V4L2_MBUS_CSI2_DPHY;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	cfg->bus.mipi_csi2.num_data_lanes = 0 | V4L2_MBUS_CSI2_4_LANE | V4L2_MBUS_CSI2_CHANNEL_0;
-#else
-	cfg->flags = 0 | V4L2_MBUS_CSI2_4_LANE | V4L2_MBUS_CSI2_CHANNEL_0;
-#endif
+	/* The BSP VIN interprets this field as lane and virtual-channel flags. */
+	cfg->bus.mipi_csi2.num_data_lanes = V4L2_MBUS_CSI2_4_LANE |
+		V4L2_MBUS_CSI2_CHANNEL_0;
 	return 0;
 }
 
@@ -563,46 +604,26 @@ static int sensor_s_dv_timings(struct v4l2_subdev *sd,
 	return 0;
 }
 
-static int sensor_g_dv_timings(struct v4l2_subdev *sd,
-				struct v4l2_dv_timings *timings)
+static int sensor_query_dv_timings(struct v4l2_subdev *sd,
+ struct v4l2_dv_timings *timings)
 {
-	struct sensor_info *info = to_state(sd);
-	struct sensor_indetect *sensor_indet = &info->sensor_indet;
-
-	if (!timings)
-		return -EINVAL;
-
-	mutex_lock(&sensor_indet->detect_lock);
-	lt6911c_get_detected_timings(sd, timings);
-	memcpy(&info->timings, timings, sizeof(*timings));
-	mutex_unlock(&sensor_indet->detect_lock);
-
-	//v4l2_print_dv_timings(sd->name, "g_dv_timings: ", timings, false);
-
-	return 0;
+ struct sensor_info *info = to_state(sd);
+ int ret;
+ if (!timings) return -EINVAL;
+ mutex_lock(&info->sensor_indet.detect_lock);
+ *timings = info->timings;
+ ret = lt_state(info)->input_error;
+ if (!ret && (lt_state(info)->probing || lt_state(info)->pending_count ||
+              atomic_read(&lt_state(info)->irq_pending)))
+  ret = -ENOLCK;
+ mutex_unlock(&info->sensor_indet.detect_lock);
+ return ret;
 }
 
-static int sensor_query_dv_timings(struct v4l2_subdev *sd,
-				struct v4l2_dv_timings *timings)
+static int sensor_g_dv_timings(struct v4l2_subdev *sd,
+ struct v4l2_dv_timings *timings)
 {
-	struct sensor_info *info = to_state(sd);
-	struct sensor_indetect *sensor_indet = &info->sensor_indet;
-
-	if (!timings)
-		return -EINVAL;
-
-	mutex_lock(&sensor_indet->detect_lock);
-	//lt6911c_get_detected_timings(sd, timings);
-	memcpy(timings, &info->timings, sizeof(*timings));
-	//v4l2_print_dv_timings(sd->name, "query_dv_timings: ", timings, false);
-
-	if (!v4l2_valid_dv_timings(timings, &lt6911c_timings_cap, NULL, NULL)) {
-		sensor_err("%s: timings out of range\n", __func__);
-		//return -ERANGE;
-	}
-	mutex_unlock(&sensor_indet->detect_lock);
-
-	return 0;
+ return sensor_query_dv_timings(sd, timings);
 }
 
 static int sensor_enum_dv_timings(struct v4l2_subdev *sd,
@@ -673,19 +694,38 @@ static int sensor_reg_init(struct sensor_info *info)
 
 static int sensor_s_stream(struct v4l2_subdev *sd, int enable)
 {
-	struct sensor_info *info = to_state(sd);
-	sensor_print("%s on = %d, %d*%d %x\n", __func__, enable,
-		  info->current_wins->width,
-		  info->current_wins->height, info->fmt->mbus_code);
+ struct sensor_info *info = to_state(sd);
+ struct lt6911_state *state = lt_state(info);
+ struct sensor_indetect *det = &info->sensor_indet;
+ int ret = 0;
 
-	if (!enable)
-		return 0;
-
-	return sensor_reg_init(info);
+ mutex_lock(&state->io_lock);
+ if (enable) {
+  mutex_lock(&det->detect_lock);
+  ret = state->input_error;
+  if (!ret && (state->probing || state->pending_count ||
+               atomic_read(&state->irq_pending)))
+   ret = -ENOLCK;
+  mutex_unlock(&det->detect_lock);
+  if (!ret) ret = sensor_reg_init(info);
+  if (!ret) state->streaming = true;
+ } else {
+  state->streaming = false;
+  /* Allow the rest of the VIN pipeline to finish STREAMOFF before probing. */
+  state->probe_after = jiffies + msecs_to_jiffies(120);
+  mutex_lock(&det->detect_lock);
+  state->pending_count = 0;
+  state->settle_attempts = 0;
+  mutex_unlock(&det->detect_lock);
+ }
+ mutex_unlock(&state->io_lock);
+ if (!enable && !READ_ONCE(state->stopping))
+  mod_delayed_work(system_wq, &det->sensor_work, msecs_to_jiffies(120));
+ if (ret != -ENOLINK && ret != -ENOLCK)
+  sensor_print("%s on=%d result=%d\n", __func__, enable, ret);
+ return ret;
 }
 
-
-/* ----------------------------------------------------------------------- */
 static const struct v4l2_ctrl_ops sensor_ctrl_ops = {
 	.g_volatile_ctrl = sensor_g_ctrl,
 	.s_ctrl = sensor_s_ctrl,
@@ -757,287 +797,229 @@ static bool sensor_detect_res(u32 width, u32 height, u32 fps)
 	}
 }
 
-static int __sensor_insert_detect(data_type *val)
-{
-	if (hotplut_status == HOTPLUT_DP_OUT) {
-		sensor_print("hotplut status is hotplug hdmi-in out!\n");
-		*val = 0x00;
-	} else if (hotplut_status == HOTPLUT_DP_IN) {
-		sensor_print("hotplut status is hotplug hdmi-in in!\n");
-		*val = 0x01;
-	} else if (hotplut_status == HOTPLUT_DP_NOSUPPRT) {
-		sensor_print("hotplut status is hotplug not support resolution!\n");
-		*val = 0x00;
-	} else if (hotplut_status == HOTPLUT_DP_RESOLUTION) {
-		sensor_print("hotplut status is resolution change!\n");
-		*val = 0x00;
-	} else {
-		sensor_print("hotplut status is not support!\n");
-		*val = 0x00;
-	}
-
-	return 0;
-}
-
-static ssize_t get_det_status_show(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	data_type val;
-	__sensor_insert_detect(&val);
-	return sprintf(buf, "0x%x\n", val);
-}
-
-static struct device_attribute detect_dev_attrs = {
-	.attr = {
-		.name = "online",
-		.mode = S_IRUGO,
-	},
-	.show = get_det_status_show,
-	.store = NULL,
-};
-
-static void sensor_uevent_notifiy(struct v4l2_subdev *sd, int w, int h, int fps, int s_rate, int status)
-{
-	char state[16], width[16], height[16], frame[16], rate[16];
-	char *envp[7] = {
-		"SYSTEM=HDMIIN",
-		NULL,
-		NULL,
-		NULL,
-		NULL,
-		NULL,
-		NULL };
-	snprintf(state, sizeof(state), "STATE=%d", status);
-	snprintf(width, sizeof(width), "WIDTH=%d", w);
-	snprintf(height, sizeof(height), "HEIGHT=%d", h);
-	snprintf(frame, sizeof(frame), "FPS=%d", fps);
-	snprintf(rate, sizeof(rate), "RATE=%d", s_rate);
-	envp[1] = width;
-	envp[2] = height;
-	envp[3] = frame;
-	envp[4] = rate;
-	envp[5] = state;
-	snprintf(dev_info, sizeof(dev_info), "s:%d-w:%d-h:%d-fps:%d-r:%d", status, w, h, fps, s_rate);
-	kobject_uevent_env(&sd->dev->kobj, KOBJ_CHANGE, envp);
-}
-
-static unsigned int fs_value_old;
 static void sensor_det_work(struct work_struct *work)
 {
-	struct delayed_work *delayed_work = to_delayed_work(work);
-	struct sensor_indetect *sensor_indet = container_of(delayed_work, struct sensor_indetect, sensor_work);
-	struct sensor_info *info = container_of(sensor_indet, struct sensor_info, sensor_indet);
-	struct v4l2_subdev *sd = &info->sd;
-	struct v4l2_dv_timings timings;
-	struct v4l2_event sensor_ev_fmt;
-	unsigned int changes = 0;
-	bool timing_changed = 0;
-	bool fs_value_changed = 0;
-	unsigned int stream_count;
-	unsigned int fs_value = 0;
-
-	mutex_lock(&sensor_indet->detect_lock);
-
-	lt6911c_get_detected_timings(sd, &timings);
-	timing_changed = v4l2_match_dv_timings(&info->timings, &timings, 0, false) ? 0 : 1;
-
-	lt6911c_get_audio_sampling_rate(sd, &fs_value);
-	if (fs_value != fs_value_old) {
-		fs_value_old = fs_value;
-		fs_value_changed = 1;
-		sensor_print("audio sampling rate has been changed to %d HZ.\n", fs_value);
-	} else {
-		fs_value_changed = 0;
-		sensor_print("audio sampling rate(%d HZ) has not changed.\n", fs_value);
-	}
-
-	if (!timing_changed && !fs_value_changed) {
-		sensor_err("%s: timings and audio sampling rate has not changed, do nothing!\n", __func__);
-	} else {
-		/* At least one of the timings and audio sampling rate has changed */
-		if (!v4l2_valid_dv_timings(&timings, &lt6911c_timings_cap, NULL, NULL)) {
-			sensor_err("%s: timings out of range\n", __func__);
-			hotplut_status = HOTPLUT_DP_OUT;
-			v4l2_ctrl_s_ctrl(info->sensor_indet.ctrl_hotplug, HOTPLUT_DP_OUT); /* not signal -- dp out */
-			sensor_uevent_notifiy(sd, 0, 0, 0, 0, 0);
-			sensor_print("%s send hotplug dp out to user\n", sd->name);
-		} else {
-			if (!sensor_detect_res(timings.bt.width, timings.bt.height, fps_calc(&timings.bt))) {
-				sensor_err("%s: driver not support %dfps@%dx%d, need add to sensor win_size\n",
-							__func__, fps_calc(&timings.bt), timings.bt.width, timings.bt.height);
-				hotplut_status = HOTPLUT_DP_NOSUPPRT;
-				v4l2_ctrl_s_ctrl(info->sensor_indet.ctrl_hotplug, HOTPLUT_DP_NOSUPPRT); /* signal -- resolution not support */
-				sensor_uevent_notifiy(sd, 0, 0, 0, 0, -1);
-				sensor_print("%s send hotplug not support resolution to user\n", sd->name);
-			} else  {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-				stream_count = info->stream_count;
-#else
-				stream_count = sd->entity.stream_count;
-#endif
-				if (stream_count && timing_changed) {
-					changes |= V4L2_EVENT_SRC_CH_RESOLUTION;  /* signal -- resolution change */
-			} else {
-					//lt6911c_get_audio_sampling_rate(sd, &fs_value);
-					v4l2_ctrl_s_ctrl(info->sensor_indet.ctrl_hotplug, HOTPLUT_DP_IN); /* signal -- dp in */
-					hotplut_status = HOTPLUT_DP_IN;
-					sensor_uevent_notifiy(sd, timings.bt.width, timings.bt.height,
-									fps_calc(&timings.bt), fs_value, 1);
-					sensor_print("%s send hotplug dp in to user\n", sd->name);
-				}
-			}
-			if (changes) {
-				sensor_ev_fmt.id = 0;
-				sensor_ev_fmt.type = V4L2_EVENT_SOURCE_CHANGE,
-				sensor_ev_fmt.u.src_change.changes = changes;
-				v4l2_subdev_notify_event(sd, &sensor_ev_fmt);
-				sensor_print("%s send resolution change to user\n", sd->name);
-			}
-		}
-	}
-	memcpy(&info->timings, &timings, sizeof(timings));
-
-	mutex_unlock(&sensor_indet->detect_lock);
+ struct delayed_work *dw = to_delayed_work(work);
+ struct sensor_indetect *det = container_of(dw, struct sensor_indetect, sensor_work);
+ struct sensor_info *info = container_of(det, struct sensor_info, sensor_indet);
+ struct lt6911_state *state = lt_state(info);
+ struct v4l2_dv_timings timings;
+ struct v4l2_event event = { .type = V4L2_EVENT_SOURCE_CHANGE };
+ int ret, ctrl_value;
+ bool changed, confirming = false, input_event = false;
+ unsigned int delay_ms = 0;
+ unsigned long now;
+ u32 width, height, fps;
+ if (READ_ONCE(state->stopping)) return;
+ mutex_lock(&state->io_lock);
+ if (state->streaming) {
+  /* Avoid touching the timing meters while valid frames are flowing.
+   * After an input change there are no valid frames to preserve, so keep
+   * probing even if userspace has not stopped the capture stream yet. */
+  mutex_lock(&det->detect_lock);
+  if (atomic_xchg(&state->irq_pending, 0)) {
+   input_event = true;
+   state->pending_count = 0;
+   sensor_print("HDMI event: rechecking input during capture\n");
+  }
+  if (!state->input_error && !input_event) {
+   delay_ms = clamp_val(READ_ONCE(poll_interval_ms), 500, 60000);
+   mutex_unlock(&det->detect_lock);
+   mutex_unlock(&state->io_lock);
+   goto reschedule;
+  }
+  mutex_unlock(&det->detect_lock);
+ }
+ now = jiffies;
+ if (time_before(now, state->probe_after)) {
+  delay_ms = max_t(unsigned int, 1,
+   jiffies_to_msecs(state->probe_after - now));
+  mutex_unlock(&state->io_lock);
+  goto reschedule;
+ }
+ /* Consume only the event which starts this probe. An IRQ during I2C access
+  * remains pending and its queued work must not be cancelled on success. */
+ mutex_lock(&det->detect_lock);
+ state->probing = true;
+ if (time_after_eq(jiffies, state->burst_deadline))
+  state->settle_attempts = 0;
+ if (atomic_xchg(&state->irq_pending, 0))
+  state->pending_count = 0;
+ mutex_unlock(&det->detect_lock);
+ state->settle_attempts++;
+ state->probe_count++;
+ ret = lt6911c_get_detected_timings(&info->sd, &timings);
+ mutex_lock(&det->detect_lock);
+ state->last_sample = timings;
+ state->last_read_error = ret;
+ /* With no HDMI input this firmware leaves small, non-zero meter residue. */
+ if (!ret && (timings.bt.width < lt6911c_timings_cap.bt.min_width ||
+              timings.bt.height < lt6911c_timings_cap.bt.min_height ||
+              timings.bt.pixelclock < 10000000))
+  ret = -ENOLINK;
+ if (!ret && !v4l2_valid_dv_timings(&timings, &lt6911c_timings_cap, NULL, NULL))
+  ret = -ERANGE;
+ if (ret) state->probe_failures++;
+ /* Ignore small clock-meter jitter; dimensions/rate changes still notify. */
+ changed = state->input_error != ret ||
+  (!ret && (info->timings.bt.width != timings.bt.width ||
+            info->timings.bt.height != timings.bt.height ||
+            fps_calc(&info->timings.bt) != fps_calc(&timings.bt)));
+ /* Require two matching observations before publishing a transition. */
+ width = ret ? 0 : timings.bt.width;
+ height = ret ? 0 : timings.bt.height;
+ fps = ret ? 0 : fps_calc(&timings.bt);
+ if (changed) {
+  if (state->pending_error == ret && state->pending_width == width &&
+      state->pending_height == height && state->pending_fps == fps)
+   state->pending_count++;
+  else {
+   state->pending_error = ret;
+   state->pending_width = width;
+   state->pending_height = height;
+   state->pending_fps = fps;
+   state->pending_count = 1;
+  }
+  confirming = state->pending_count < 2;
+  if (confirming) changed = false;
+ } else {
+  state->pending_count = 0;
+ }
+ /* An IRQ arriving while reading must be checked, not called settled. Keep
+  * a burst count across IRQs and unchanged samples: the meter itself may
+  * provoke another event. A quiet second starts a fresh burst. */
+ if (atomic_read(&state->irq_pending)) confirming = true;
+ state->burst_deadline = jiffies + msecs_to_jiffies(1000);
+ if (state->settle_attempts >= 6) {
+  if (!ret) state->probe_failures++;
+  ret = -ENOLCK;
+  confirming = false;
+  changed = state->input_error != ret || info->timings.bt.width != 0;
+  state->probe_after = jiffies + msecs_to_jiffies(
+   clamp_val(READ_ONCE(poll_interval_ms), 500, 60000));
+  state->settle_attempts = 0;
+ }
+ if (!confirming) {
+  state->input_error = ret;
+  if (ret) memset(&timings, 0, sizeof(timings));
+  info->timings = timings;
+  state->pending_count = 0;
+ }
+ state->probing = false;
+ delay_ms = confirming ? 100 : ret ?
+  clamp_val(READ_ONCE(poll_interval_ms), 500, 60000) : 0;
+ if (!confirming && !ret)
+  sensor_print("HDMI detection settled: probes=%u failures=%u irq=%d; waiting for event\n",
+    state->probe_count, state->probe_failures, atomic_read(&state->irq_count));
+ mutex_unlock(&det->detect_lock);
+ mutex_unlock(&state->io_lock);
+ if (changed) {
+  ctrl_value = ret ? HOTPLUT_DP_OUT :
+   (sensor_detect_res(timings.bt.width, timings.bt.height, fps_calc(&timings.bt)) ?
+     HOTPLUT_DP_IN : HOTPLUT_DP_NOSUPPRT);
+  if (det->ctrl_hotplug) v4l2_ctrl_s_ctrl(det->ctrl_hotplug, ctrl_value);
+  event.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION;
+  v4l2_subdev_notify_event(&info->sd, &event);
+  sensor_print("HDMI input %s: %ux%u@%u error=%d\n", ret ? "unavailable" : "locked",
+    timings.bt.width, timings.bt.height, fps_calc(&timings.bt), ret);
+ }
+reschedule:
+ /* A locked idle receiver is event-driven. While streaming, the watchdog
+  * checks for missed IRQs without touching timing registers. A receiver
+  * with lost input continues probing until the signal is valid again. */
+ if (delay_ms && !READ_ONCE(state->stopping))
+  schedule_delayed_work(&det->sensor_work, msecs_to_jiffies(delay_ms));
 }
 
 static irqreturn_t sensor_det_irq_func(int irq, void *priv)
 {
-	struct v4l2_subdev *sd = priv;
-	struct sensor_info *info = to_state(sd);
-	struct sensor_indetect *sensor_indet = &info->sensor_indet;
-
-	schedule_delayed_work(&sensor_indet->sensor_work, 0);
-
-	return IRQ_HANDLED;
-}
-
-static int sensor_det_init(struct v4l2_subdev *sd)
-{
-	int ret;
-	struct device_node *np = NULL;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-	enum of_gpio_flags gc;
-#endif
-	struct sensor_info *info = to_state(sd);
-	struct sensor_indetect *sensor_indet = &info->sensor_indet;
-	char *node_name = "sensor_detect";
-	char *hotplug_gpio_name = "hotplug_gpios";
-	char *power_gpio_name = "power_gpios";
-	char *power_switch_gpio_name = "power1_gpios";
-	char *reset_gpio_name = "reset_gpios";
-
-	np = of_find_node_by_name(NULL, node_name);
-	if (np == NULL) {
-		sensor_err("can not find the %s node\n", node_name);
-		return -EINVAL;
-	}
-
-	/* power on sensor to detect hotplug*/
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-	sensor_indet->power_gpio.gpio = of_get_named_gpio_flags(np, power_gpio_name, 0, &gc);
-#else
-	sensor_indet->power_gpio.gpio = of_get_named_gpio(np, power_gpio_name, 0);
-#endif
-	sensor_dbg("get form %s gpio is %d\n", power_gpio_name, sensor_indet->power_gpio.gpio);
-	/* The Avaota adapter has a fixed supply, so this GPIO is optional. */
-	if (gpio_is_valid(sensor_indet->power_gpio.gpio)) {
-		ret = gpio_request(sensor_indet->power_gpio.gpio, NULL);
-		if (ret < 0) {
-			sensor_err("request %s fail!\n", power_gpio_name);
-			return -1;
-		}
-		gpio_direction_output(sensor_indet->power_gpio.gpio, 1);
-	}
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-	power_switch_gpio.gpio = of_get_named_gpio_flags(np, power_switch_gpio_name, 0, &gc);
-#else
-	power_switch_gpio.gpio = of_get_named_gpio(np, power_switch_gpio_name, 0);
-#endif
-	sensor_dbg("get form %s gpio is %d\n", power_switch_gpio_name, power_switch_gpio.gpio);
-	if (!gpio_is_valid(power_switch_gpio.gpio)) {
-		/* Fixed adapter power does not need a second enable GPIO. */
-	} else {
-		ret = gpio_request(power_switch_gpio.gpio, NULL);
-		if (ret < 0) {
-			sensor_err("request %s fail!\n", power_switch_gpio_name);
-			return -1;
-		}
-		gpio_direction_output(power_switch_gpio.gpio, 1);
-	}
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-	sensor_indet->reset_gpio.gpio = of_get_named_gpio_flags(np, reset_gpio_name, 0, &gc);
-#else
-	sensor_indet->reset_gpio.gpio = of_get_named_gpio(np, reset_gpio_name, 0);
-#endif
-	sensor_dbg("get form %s gpio is %d\n", reset_gpio_name, sensor_indet->reset_gpio.gpio);
-	/* The adapter ties RSTN high; only pulse it when wired. */
-	if (gpio_is_valid(sensor_indet->reset_gpio.gpio)) {
-		ret = gpio_request(sensor_indet->reset_gpio.gpio, NULL);
-		if (ret < 0) {
-			sensor_err("request %s fail!\n", reset_gpio_name);
-			return -1;
-		}
-		gpio_direction_output(sensor_indet->reset_gpio.gpio, 0);
-		usleep_range(1000, 1200);
-		gpio_direction_output(sensor_indet->reset_gpio.gpio, 1);
-	}
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-	sensor_indet->hotplug_det_gpio.gpio = of_get_named_gpio_flags(np, hotplug_gpio_name, 0, &gc);
-#else
-	sensor_indet->hotplug_det_gpio.gpio = of_get_named_gpio(np, hotplug_gpio_name, 0);
-#endif
-	sensor_dbg("get form %s gpio is %d\n", hotplug_gpio_name, sensor_indet->hotplug_det_gpio.gpio);
-	if (!gpio_is_valid(sensor_indet->hotplug_det_gpio.gpio)) {
-		sensor_err("fetch %s from device_tree failed\n", hotplug_gpio_name);
-		return -ENODEV;
-	} else {
-		ret = gpio_request(sensor_indet->hotplug_det_gpio.gpio, NULL);
-		if (ret < 0) {
-			sensor_err("request %s fail!\n", hotplug_gpio_name);
-			return -1;
-		}
-
-		sensor_indet->hotplug_det_irq = gpio_to_irq(sensor_indet->hotplug_det_gpio.gpio);
-		if (sensor_indet->hotplug_det_irq <= 0) {
-			sensor_err("gpio %d get irq err\n", sensor_indet->hotplug_det_gpio.gpio);
-			return -1;
-		}
-		ret = request_irq(sensor_indet->hotplug_det_irq, sensor_det_irq_func,
-				IRQF_TRIGGER_RISING,/* IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING, */
-				"sensor_detect", sd);
-	}
-
-	INIT_DELAYED_WORK(&sensor_indet->sensor_work, sensor_det_work);
-	mutex_init(&sensor_indet->detect_lock);
-
-	sensor_dbg("%s seccuss\n", __func__);
-	return 0;
+ struct sensor_info *info = to_state((struct v4l2_subdev *)priv);
+ if (!READ_ONCE(lt_state(info)->stopping)) {
+  atomic_inc(&lt_state(info)->irq_count);
+  atomic_set(&lt_state(info)->irq_pending, 1);
+  mod_delayed_work(system_wq, &info->sensor_indet.sensor_work, msecs_to_jiffies(120));
+ }
+ return IRQ_HANDLED;
 }
 
 static void sensor_det_exit(struct v4l2_subdev *sd)
 {
-	struct sensor_info *info = to_state(sd);
-	struct sensor_indetect *sensor_indet = &info->sensor_indet;
-
-	cancel_delayed_work_sync(&sensor_indet->sensor_work);
-	if (sensor_indet->hotplug_det_irq > 0) {
-		disable_irq(sensor_indet->hotplug_det_irq);
-		free_irq(sensor_indet->hotplug_det_irq, sd);
-	}
-
-	if (sensor_indet->hotplug_det_gpio.gpio > 0)
-		gpio_free(sensor_indet->hotplug_det_gpio.gpio);
-
-	if (sensor_indet->power_gpio.gpio > 0)
-		gpio_free(sensor_indet->power_gpio.gpio);
-
-	if (power_switch_gpio.gpio > 0)
-		gpio_free(power_switch_gpio.gpio);
+ struct sensor_info *info = to_state(sd);
+ struct sensor_indetect *det = &info->sensor_indet;
+ struct lt6911_state *state = lt_state(info);
+ WRITE_ONCE(state->stopping, true);
+ /* Stop the producer before cancelling work. dev_id must match request_irq. */
+ if (state->irq_requested) {
+  free_irq(det->hotplug_det_irq, sd);
+  state->irq_requested = false;
+ }
+ cancel_delayed_work_sync(&det->sensor_work);
+ if (gpio_is_valid(det->hotplug_det_gpio.gpio)) gpio_free(det->hotplug_det_gpio.gpio);
+ if (gpio_is_valid(det->reset_gpio.gpio)) gpio_free(det->reset_gpio.gpio);
+ if (gpio_is_valid(det->power_gpio.gpio)) gpio_free(det->power_gpio.gpio);
+ if (gpio_is_valid(state->power_switch)) gpio_free(state->power_switch);
+ det->hotplug_det_gpio.gpio = det->reset_gpio.gpio = det->power_gpio.gpio = -1;
+ state->power_switch = -1;
 }
 
+static int lt_request_gpio(struct device_node *np, const char *name,
+ unsigned long flags, int *owned)
+{
+ int gpio, ret;
+ /* Fixed supply and fixed-high reset do not require GPIO resources. */
+ if (!of_find_property(np, name, NULL)) return 0;
+ gpio = of_get_named_gpio(np, name, 0);
+ if (gpio < 0) return gpio;
+ ret = gpio_request_one(gpio, flags, name);
+ if (!ret) *owned = gpio;
+ return ret;
+}
+
+static int sensor_det_init(struct v4l2_subdev *sd)
+{
+ struct sensor_info *info = to_state(sd);
+ struct sensor_indetect *det = &info->sensor_indet;
+ struct lt6911_state *state = lt_state(info);
+ struct device_node *np;
+ int ret;
+ np = of_find_node_by_name(NULL, "sensor_detect");
+ if (!np) return -EINVAL;
+ state->refclk_hz = refclk_hz;
+ of_property_read_u32(np, "lontium,refclk-frequency", &state->refclk_hz);
+ if (state->refclk_hz != 24000000 && state->refclk_hz != 27000000) {
+  ret = -EINVAL; goto out;
+ }
+ ret = lt_request_gpio(np, "power_gpios", GPIOF_OUT_INIT_HIGH, &det->power_gpio.gpio);
+ if (ret) goto out;
+ ret = lt_request_gpio(np, "power1_gpios", GPIOF_OUT_INIT_HIGH, &state->power_switch);
+ if (ret) goto out;
+ if (!lt_reset_tied_high(sd)) {
+  ret = lt_request_gpio(np, "reset_gpios", GPIOF_OUT_INIT_LOW, &det->reset_gpio.gpio);
+  if (ret) goto out;
+  if (gpio_is_valid(det->reset_gpio.gpio)) {
+   usleep_range(1000, 1200);
+   gpio_set_value(det->reset_gpio.gpio, 1);
+  }
+ }
+ ret = lt_request_gpio(np, "hotplug_gpios", GPIOF_IN, &det->hotplug_det_gpio.gpio);
+ if (ret) goto out;
+ if (!gpio_is_valid(det->hotplug_det_gpio.gpio)) { ret = -EINVAL; goto out; }
+ det->hotplug_det_irq = gpio_to_irq(det->hotplug_det_gpio.gpio);
+ if (det->hotplug_det_irq < 0) { ret = det->hotplug_det_irq; goto out; }
+ /* Keep both edges until this module firmware's event pulse polarity is
+  * established; in particular, do not discard a real unplug falling edge. */
+ ret = request_irq(det->hotplug_det_irq, sensor_det_irq_func,
+   IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING, "lt6911-hdmi", sd);
+ if (!ret) {
+  state->irq_requested = true;
+  sensor_print("HDMI detection gpio=%d irq=%d reset=%s refclk=%u\n",
+    det->hotplug_det_gpio.gpio, det->hotplug_det_irq,
+    gpio_is_valid(det->reset_gpio.gpio) ? "gpio" : "fixed-high", state->refclk_hz);
+ }
+out:
+ of_node_put(np);
+ return ret;
+}
 
 static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_ops *ops)
 {
@@ -1072,24 +1054,80 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-static int sensor_probe(struct i2c_client *client)
-#else
-static int sensor_probe(struct i2c_client *client,
-			const struct i2c_device_id *id)
-#endif
+static ssize_t online_show(struct device *dev,
+			   struct device_attribute *attr, char *buf)
 {
-	int ret;
+	struct v4l2_subdev *sd = i2c_get_clientdata(to_i2c_client(dev));
+	struct sensor_info *info = to_state(sd);
+	struct lt6911_state *state = lt_state(info);
+	bool online;
+
+	mutex_lock(&info->sensor_indet.detect_lock);
+	online = !state->input_error && !state->probing &&
+		 !state->pending_count && !atomic_read(&state->irq_pending);
+	mutex_unlock(&info->sensor_indet.detect_lock);
+	return sysfs_emit(buf, "0x%x\n", online);
+}
+static DEVICE_ATTR_RO(online);
+
+static ssize_t signal_debug_show(struct device *dev,
+                                 struct device_attribute *attr, char *buf)
+{
+ struct v4l2_subdev *sd = i2c_get_clientdata(to_i2c_client(dev));
+ struct sensor_info *info = to_state(sd);
+ struct lt6911_state *state = lt_state(info);
+ struct v4l2_bt_timings bt;
+ unsigned int probes, failures;
+ int input_error, read_error, irq_count, gpio_level;
+
+ mutex_lock(&info->sensor_indet.detect_lock);
+ bt = state->last_sample.bt;
+ input_error = state->input_error;
+ read_error = state->last_read_error;
+ probes = state->probe_count;
+ failures = state->probe_failures;
+ irq_count = atomic_read(&state->irq_count);
+ mutex_unlock(&info->sensor_indet.detect_lock);
+ gpio_level = gpio_get_value_cansleep(info->sensor_indet.hotplug_det_gpio.gpio);
+
+ return sysfs_emit(buf,
+   "input_error=%d read_error=%d gpio=%d irqs=%d probes=%u failures=%u raw=%ux%u pixelclock=%llu\n",
+   input_error, read_error, gpio_level, irq_count, probes, failures,
+   bt.width, bt.height, (unsigned long long)bt.pixelclock);
+}
+static DEVICE_ATTR_RO(signal_debug);
+
+static int sensor_probe(struct i2c_client *client)
+{
+
 	struct v4l2_subdev *sd;
 	struct sensor_info *info;
+	struct device_node *np;
+	int ret;
 
-	info = kzalloc(sizeof(struct sensor_info), GFP_KERNEL);
+	info = kzalloc(sizeof(struct lt6911_state), GFP_KERNEL);
 	if (info == NULL)
 		return -ENOMEM;
+	np = of_find_node_by_name(NULL, "sensor_detect");
+	lt_state(info)->reset_fixed = np &&
+		of_property_read_bool(np, "lontium,reset-tied-high");
+	of_node_put(np);
 	sd = &info->sd;
 	cci_dev_probe_helper(sd, client, &sensor_ops, &cci_drv);
 	sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
-	sensor_init_controls(sd, &sensor_ctrl_ops);
+	mutex_init(&info->sensor_indet.detect_lock);
+	mutex_init(&lt_state(info)->io_lock);
+ atomic_set(&lt_state(info)->irq_pending, 0);
+ atomic_set(&lt_state(info)->irq_count, 0);
+ lt_state(info)->probe_after = jiffies;
+ INIT_DELAYED_WORK(&info->sensor_indet.sensor_work, sensor_det_work);
+ info->sensor_indet.hotplug_det_gpio.gpio = -1;
+ info->sensor_indet.reset_gpio.gpio = -1;
+ info->sensor_indet.power_gpio.gpio = -1;
+ lt_state(info)->power_switch = -1;
+ lt_state(info)->input_error = -ENOLINK;
+ ret = sensor_init_controls(sd, &sensor_ctrl_ops);
+ if (ret) goto fail_controls;
 	mutex_init(&info->lock);
 	restart = 0;
 
@@ -1109,36 +1147,48 @@ static int sensor_probe(struct i2c_client *client,
 	info->sensor_i2c_addr = I2C_ADDR >> 1;
 #endif
 
-	sensor_det_init(sd);
-
-	ret = device_create_file(sd->dev, &detect_dev_attrs);
-	if (ret) {
-		sensor_err("class_create file fail!\n");
-	}
-
-	return 0;
+	ret = sensor_det_init(sd);
+ if (ret) {
+  sensor_det_exit(sd);
+  v4l2_ctrl_handler_free(&info->handler);
+  goto fail_controls;
+ }
+ ret = device_create_file(&client->dev, &dev_attr_online);
+ if (ret) {
+  sensor_det_exit(sd);
+  v4l2_ctrl_handler_free(&info->handler);
+  goto fail_controls;
+ }
+ ret = device_create_file(&client->dev, &dev_attr_signal_debug);
+ if (ret) {
+  device_remove_file(&client->dev, &dev_attr_online);
+  sensor_det_exit(sd);
+  v4l2_ctrl_handler_free(&info->handler);
+  goto fail_controls;
+ }
+ schedule_delayed_work(&info->sensor_indet.sensor_work, msecs_to_jiffies(500));
+ return 0;
+fail_controls:
+ cci_dev_remove_helper(client, &cci_drv);
+ kfree(info);
+ return ret;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
-static int sensor_remove(struct i2c_client *client)
-#else
 static void sensor_remove(struct i2c_client *client)
-#endif
 {
 	struct v4l2_subdev *sd;
 
+	device_remove_file(&client->dev, &dev_attr_signal_debug);
+	device_remove_file(&client->dev, &dev_attr_online);
 	if (client)
 		sensor_det_exit(i2c_get_clientdata(client));
 	else
 		sensor_det_exit(cci_drv.sd);
 
 	sd = cci_dev_remove_helper(client, &cci_drv);
-	device_remove_file(sd->dev, &detect_dev_attrs);
+	v4l2_ctrl_handler_free(&to_state(sd)->handler);
 	kfree(to_state(sd));
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
-	return 0;
-#endif
 }
 
 static const struct i2c_device_id sensor_id[] = {

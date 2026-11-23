@@ -3,4 +3,4 @@ obj-$(CONFIG_AW_THERMAL)	+= sunxi_thermal.o
 obj-$(CONFIG_AW_EXT_THERMAL_ZONE)	+= sunxi_ext_thermal_zone.o
 obj-$(CONFIG_AW_CPUFREQ_CLAMP)	+= sunxi_cpufreq_clamp.o
 obj-$(CONFIG_AW_THERMAL_CRITICAL_HANDLER) += sunxi_critical_handler.o
-ccflags-y := -DDYNAMIC_DEBUG_MODULE
+ccflags-y := -DDYNAMIC_DEBUG_MODULE -I$(srctree)/drivers/thermal

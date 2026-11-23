@@ -290,6 +290,8 @@ struct vin_osd {
 };
 
 struct vin_vid_cap {
+	/* This video node owns a VIN pipeline even when its sensor is shared. */
+	bool pipeline_opened;
 	struct video_device vdev;
 	struct vin_frame frame;
 	struct vin_osd osd;

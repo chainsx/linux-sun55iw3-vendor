@@ -942,9 +942,13 @@ static int hidg_bind(struct usb_configuration *c, struct usb_function *f)
 	hidg->out_ep = NULL;
 	if (hidg->use_out_ep) {
 		ep = usb_ep_autoconfig(c->cdev->gadget, &hidg_fs_out_ep_desc);
-		if (!ep)
-			goto fail;
-		hidg->out_ep = ep;
+		if (ep) {
+			hidg->out_ep = ep;
+		} else {
+			/* SET_REPORT over ep0 works when no interrupt OUT EP is free. */
+			hidg->use_out_ep = false;
+			INFO(c->cdev, "HID OUT endpoint unavailable, using ep0 SET_REPORT\n");
+		}
 	}
 
 	/* used only if use_out_ep == 1 */
@@ -1018,7 +1022,11 @@ static int hidg_bind(struct usb_configuration *c, struct usb_function *f)
 fail_free_descs:
 	usb_free_all_descriptors(f);
 fail:
-	ERROR(f->config->cdev, "hidg_bind FAILED\n");
+	ERROR(f->config->cdev,
+	      "hidg_bind FAILED: status=%d in_ep=%s out_ep=%s report_length=%u\n",
+	      status, hidg->in_ep ? hidg->in_ep->name : "none",
+	      hidg->out_ep ? hidg->out_ep->name : "none",
+	      hidg->report_length);
 	if (hidg->req != NULL)
 		free_ep_req(hidg->in_ep, hidg->req);
 

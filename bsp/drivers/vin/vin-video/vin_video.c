@@ -506,6 +506,9 @@ static int queue_setup(struct vb2_queue *vq,
 	cap->frame.bytesperline[0] = cap->frame.o_width * cap->frame.fmt.depth[0] / 8;
 	cap->frame.bytesperline[1] = cap->frame.o_width * cap->frame.fmt.depth[1] / 8;
 	cap->frame.bytesperline[2] = cap->frame.o_width * cap->frame.fmt.depth[2] / 8;
+	if (cap->frame.fmt.fourcc == V4L2_PIX_FMT_NV12)
+		cap->frame.bytesperline[0] =
+			roundup(cap->frame.o_width, VIN_ALIGN_WIDTH);
 
 #if VIN_FALSE
 	size = cap->frame.o_width * cap->frame.o_height;
@@ -818,7 +821,10 @@ static int vin_pipeline_try_format(struct vin_core *vinc,
 	int ret, i = 0, sd_ind;
 	int ch_id;
 
-	if (WARN_ON(!sd || !tfmt || !fmt_id))
+	/* Userspace may probe formats before selecting an input. */
+	if (!sd)
+		return -ENODEV;
+	if (!tfmt || !fmt_id || !*fmt_id)
 		return -EINVAL;
 
 	memset(&sfmt, 0, sizeof(sfmt));
@@ -1035,8 +1041,9 @@ static int vidioc_try_fmt_vid_cap_mplane(struct file *file, void *priv,
 					 struct v4l2_format *f)
 {
 	struct vin_core *vinc = video_drvdata(file);
-	struct v4l2_mbus_framefmt mf;
+	struct v4l2_mbus_framefmt mf = { 0 };
 	struct vin_fmt *ffmt = NULL;
+	int ret;
 
 	ffmt = vin_find_format(&f->fmt.pix_mp.pixelformat, NULL,
 		VIN_FMT_ALL, -1, false);
@@ -1048,7 +1055,9 @@ static int vidioc_try_fmt_vid_cap_mplane(struct file *file, void *priv,
 	mf.width = f->fmt.pix_mp.width;
 	mf.height = f->fmt.pix_mp.height;
 	mf.code = ffmt->mbus_code;
-	vin_pipeline_try_format(vinc, &mf, &ffmt, true);
+	ret = vin_pipeline_try_format(vinc, &mf, &ffmt, true);
+	if (ret)
+		return ret;
 
 	f->fmt.pix_mp.width = mf.width;
 	f->fmt.pix_mp.height = mf.height;
@@ -1268,6 +1277,17 @@ static int __vin_set_fmt(struct vin_core *vinc, struct v4l2_format *f)
 	for (i = 0; i < pixm->num_planes; ++i) {
 		pixm->plane_fmt[i].bytesperline = f->fmt.pix_mp.width * cap->frame.fmt.depth[i] / 8;
 		pixm->plane_fmt[i].sizeimage = f->fmt.pix_mp.width * f->fmt.pix_mp.height * cap->frame.fmt.depth[i] / 8;
+	}
+	if (cap->frame.fmt.fourcc == V4L2_PIX_FMT_NV12) {
+		/* The UV bytes do not increase the luma line stride. Keep the
+		 * advertised allocation size consistent with queue_setup(). */
+		pixm->plane_fmt[0].bytesperline =
+			roundup(f->fmt.pix_mp.width, VIN_ALIGN_WIDTH);
+		pixm->plane_fmt[0].sizeimage =
+			roundup(f->fmt.pix_mp.width, VIN_ALIGN_WIDTH) *
+			roundup(f->fmt.pix_mp.height, VIN_ALIGN_HEIGHT) * 3 / 2;
+		cap->frame.bytesperline[0] = pixm->plane_fmt[0].bytesperline;
+		cap->frame.payload[0] = pixm->plane_fmt[0].sizeimage;
 	}
 
 out:
@@ -1984,29 +2004,40 @@ void vin_timer_update(struct vin_core *vinc, int ms)
 static int __vin_sensor_setup_link(struct vin_core *vinc, struct modules_config *module,
 					int i, int en)
 {
-	struct vin_md *vind = dev_get_drvdata(vinc->v4l2_dev->dev);
+	struct vin_md *vind;
 	struct v4l2_subdev *sensor = module->modules.sensor[i].sd;
 	struct v4l2_subdev *subdev;
 	struct media_entity *entity = NULL;
 	struct media_link *link = NULL;
-	__maybe_unused struct sensor_info *info = to_state(sensor);
+	struct media_link *candidate;
+	__maybe_unused struct sensor_info *info;
 	int ret;
 
-	if (sensor == NULL)
-		return -1;
+	if (!sensor || !vinc->v4l2_dev || !vinc->v4l2_dev->dev)
+		return -ENODEV;
+	vind = dev_get_drvdata(vinc->v4l2_dev->dev);
+	if (!vind)
+		return -ENODEV;
+	info = to_state(sensor);
 
 	if (vinc->mipi_sel != 0xff)
 		subdev = vind->mipi[vinc->mipi_sel].sd;
 	else
 		subdev = vind->csi[vinc->csi_sel].sd;
+	if (!subdev)
+		return -ENODEV;
 
 	entity = &sensor->entity;
-	list_for_each_entry(link, &entity->links, list) {
-		if (link->source->entity == entity && link->sink->entity == &subdev->entity)
-				break;
+	list_for_each_entry(candidate, &entity->links, list) {
+		if (candidate->source->entity == entity &&
+		    candidate->sink->entity == &subdev->entity &&
+		    candidate->graph_obj.mdev == &vind->media_dev) {
+			link = candidate;
+			break;
+		}
 	}
-	if (link == NULL)
-		return -1;
+	if (!link)
+		return -ENODEV;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	if (info->stream_count >= 1)
 		return 0;
@@ -2139,6 +2170,8 @@ static int __csi_isp_setup_link(struct vin_core *vinc, int en)
 	return 0;
 }
 
+static int vidioc_s_input(struct file *file, void *priv, unsigned int i);
+
 static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 {
 	struct vin_core *vinc = video_drvdata(file);
@@ -2160,6 +2193,14 @@ static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 		goto streamon_error;
 	}
 
+	/* V4L2 input 0 is the default. Applications are not required to issue
+	 * VIDIOC_S_INPUT before STREAMON, but VIN needs it to open the pipeline. */
+	if (!cap->pipeline_opened) {
+		ret = vidioc_s_input(file, priv, 0);
+		if (ret)
+			goto streamon_error;
+	}
+
 	ret = vb2_ioctl_streamon(file, priv, i);
 	if (ret)
 		goto streamon_error;
@@ -2173,7 +2214,8 @@ static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 		os_mem_alloc(&vinc->pdev->dev, &vinc->ptn_cfg.ptn_buf);
 		if (vinc->ptn_cfg.ptn_buf.vir_addr == NULL) {
 			vin_err("ptn buffer 0x%x alloc failed!\n", cap->buf_byte_size);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto stop_vb2;
 		}
 		csic_dma_buffer_address(vinc->vipp_sel, CSI_BUF_0_A, (unsigned long)vinc->ptn_cfg.ptn_buf.dma_addr);
 #endif
@@ -2185,11 +2227,14 @@ static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 	if (vin_lpm(cap)) {
 		if (__vin_sensor_setup_link(vinc, module, valid_idx, 1) < 0) {
 			vin_err("sensor setup link failed\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto stop_vb2;
 		}
 		if (__csi_isp_setup_link(vinc, 1) < 0) {
 			vin_err("csi&isp setup link failed\n");
-			return -EINVAL;
+			__vin_sensor_setup_link(vinc, module, valid_idx, 0);
+			ret = -EINVAL;
+			goto stop_vb2;
 		}
 		clear_bit(VIN_LPM, &cap->state);
 	}
@@ -2202,15 +2247,21 @@ static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 		if (vinc->id % 4 == 1 && vin_core_gbl[vinc->id - 1]) {
 			vinc_bind = vin_core_gbl[vinc->id - 1];
 			ret = vin_pipeline_call(vinc_bind, set_stream, &vinc_bind->vid_cap.pipe, vinc_bind->stream_idx);
-			if (ret < 0)
-				vin_err("video%d %s error!\n", vinc_bind->id, __func__);
+			if (ret < 0) {
+				if (ret != -ENOLINK && ret != -ENOLCK)
+					vin_err("video%d %s error!\n", vinc_bind->id, __func__);
+				goto stop_pipeline;
+			}
 			set_bit(VIN_STREAM, &vinc_bind->vid_cap.state);
 		}
 	}
 
 	ret = vin_pipeline_call(cap->vinc, set_stream, &cap->pipe, cap->vinc->stream_idx);
-	if (ret < 0)
-		vin_err("video%d %s error!\n", vinc->id, __func__);
+	if (ret < 0) {
+		if (ret != -ENOLINK && ret != -ENOLCK)
+			vin_err("video%d %s error!\n", vinc->id, __func__);
+		goto stop_pipeline;
+	}
 	set_bit(VIN_STREAM, &cap->state);
 
 	/* set saved exp and gain for reopen, you can call the api in sensor_reg_init */
@@ -2235,7 +2286,22 @@ static int vidioc_streamon(struct file *file, void *priv, enum v4l2_buf_type i)
 #endif
 #endif
 streamon_error:
+	return ret;
 
+#if !VIN_FALSE
+stop_pipeline:
+	if (vinc_bind && vin_streaming(&vinc_bind->vid_cap)) {
+		clear_bit(VIN_STREAM, &vinc_bind->vid_cap.state);
+		vin_pipeline_call(vinc_bind, set_stream, &vinc_bind->vid_cap.pipe, 0);
+	}
+	vin_timer_del(vinc);
+	set_bit(VIN_LPM, &cap->state);
+	__csi_isp_setup_link(vinc, 0);
+	__vin_sensor_setup_link(vinc, module, valid_idx, 0);
+	mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
+#endif
+stop_vb2:
+	vb2_ioctl_streamoff(file, priv, i);
 	return ret;
 }
 
@@ -2386,6 +2452,8 @@ static int __vin_s_input(struct vin_core *vinc, unsigned int i)
 	}
 	if (__csi_isp_setup_link(vinc, 1) < 0) {
 		vin_err("csi&isp setup link failed\n");
+		__csi_isp_setup_link(vinc, 0);
+		__vin_sensor_setup_link(vinc, module, valid_idx, 0);
 		return -EINVAL;
 	}
 	inst = &module->sensors.inst[valid_idx];
@@ -2397,8 +2465,12 @@ static int __vin_s_input(struct vin_core *vinc, unsigned int i)
 	ret = vin_pipeline_call(vinc, open, &cap->pipe, &cap->vdev.entity, true);
 	if (ret < 0) {
 		vin_err("vin pipeline open failed (%d)!\n", ret);
+		mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
+		__csi_isp_setup_link(vinc, 0);
+		__vin_sensor_setup_link(vinc, module, valid_idx, 0);
 		return ret;
 	}
+	cap->pipeline_opened = true;
 	mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 
 	if (module->modules.act[valid_idx].sd != NULL) {
@@ -2478,8 +2550,14 @@ static int __vin_s_input(struct vin_core *vinc, unsigned int i)
 static int vidioc_s_input(struct file *file, void *priv, unsigned int i)
 {
 	struct vin_core *vinc = video_drvdata(file);
+	struct vin_vid_cap *cap = &vinc->vid_cap;
 	int ret;
 	__maybe_unused struct vin_core *vinc_bind = NULL;
+
+	/* Selecting the already active input must not open the pipeline twice. */
+	if (cap->pipeline_opened &&
+	    vinc->sensor_sel == (i ? vinc->front_sensor : vinc->rear_sensor))
+		return 0;
 
 	if (vinc->dma_merge_mode == 1) {
 		if (vinc->id % 4 == 1 && vin_core_gbl[vinc->id - 1]) {
@@ -2649,7 +2727,7 @@ static int vidioc_query_dv_timings(struct file *file, void *fh,
 	int ret = 0;
 
 	ret = v4l2_subdev_call(cap->pipe.sd[VIN_IND_SENSOR], video, query_dv_timings, timings);
-	if (ret)
+	if (ret && ret != -ENOLINK && ret != -ENOLCK && ret != -ENODATA)
 		vin_err("sensor query dv timings error!\n");
 
 	return ret;
@@ -3687,19 +3765,28 @@ static int vin_dfs_handler(struct vin_md *vind, bool en)
 }
 #endif
 
+static int vin_close(struct file *file);
+
 static int vin_open(struct file *file)
 {
 	struct vin_core *vinc = video_drvdata(file);
 	struct vin_vid_cap *cap = &vinc->vid_cap;
 	__maybe_unused struct vin_md *vind = dev_get_drvdata(vinc->v4l2_dev->dev);
+	int ret;
 
+	if (!cap->vdev.entity.graph_obj.mdev)
+		return -ENODEV;
+	/* Busy check and reservation must be atomic across concurrent openers. */
+	mutex_lock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 	if (vin_busy(cap)) {
+		mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 		vin_err("video%d open busy\n", vinc->id);
 		return -EBUSY;
 	}
 
 #if IS_ENABLED(CONFIG_RV_RUN_CAR_REVERSE) && (!IS_ENABLED(CONFIG_ARCH_SUN65IW1) || !IS_ENABLED(CONFIG_ARCH_SUN60IW2))
 	if (CONTROL_BY_RTOS == vinc->rpmsg.control) {
+		mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 		vin_err("video%d is controlling by rtos\n", vinc->id);
 		return -EBUSY;
 	}
@@ -3707,7 +3794,6 @@ static int vin_open(struct file *file)
 	vinc_status_rpmsg_send(ARM_VIN_START, &vinc->rpmsg);
 #endif
 
-	mutex_lock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 	set_bit(VIN_LPM, &cap->state);
 	set_bit(VIN_BUSY, &cap->state);
 	v4l2_fh_open(file);/*  create event queue  */
@@ -3721,6 +3807,14 @@ static int vin_open(struct file *file)
 
 	vin_log(VIN_LOG_VIDEO, "video%d open\n", vinc->id);
 	mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
+
+	/* Input zero is the V4L2 default. Initialize VIN for clients that only
+	 * use S_FMT and STREAMON, such as generic capture applications. */
+	ret = vidioc_s_input(file, NULL, 0);
+	if (ret) {
+		vin_close(file);
+		return ret;
+	}
 	return 0;
 }
 
@@ -3747,14 +3841,12 @@ static int vin_close(struct file *file)
 		vin_timer_del(vinc);
 
 	mutex_lock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
-	if (!cap->pipe.sd[VIN_IND_SENSOR] || !cap->pipe.sd[VIN_IND_SENSOR]->entity.use_count) {
+	if (!cap->pipeline_opened) {
 		mutex_unlock(&cap->vdev.entity.graph_obj.mdev->graph_mutex);
 		vb2_fop_release(file);
 		set_bit(VIN_LPM, &cap->state);
 		clear_bit(VIN_BUSY, &cap->state);
-		if (cap->pipe.sd[VIN_IND_SENSOR])
-			vin_err("%s is not used, video%d cannot be close!\n", cap->pipe.sd[VIN_IND_SENSOR]->name, vinc->id);
-		return -1;
+		return 0;
 	}
 
 	if (vin_streaming(cap)) {
@@ -3793,6 +3885,7 @@ static int vin_close(struct file *file)
 		io_set_flash_ctrl(cap->pipe.sd[VIN_IND_FLASH], SW_CTRL_FLASH_OFF);
 
 	ret = vin_pipeline_call(vinc, close, &cap->pipe);
+	cap->pipeline_opened = false;
 	if (ret)
 		vin_err("vin pipeline close failed!\n");
 
@@ -3885,10 +3978,13 @@ static int vin_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	struct sensor_instance *inst = get_valid_sensor(cap->vinc);
 	struct v4l2_subdev *sensor = cap->pipe.sd[VIN_IND_SENSOR];
 	struct v4l2_subdev *flash = cap->pipe.sd[VIN_IND_FLASH];
-	struct v4l2_control c;
+	struct v4l2_control c = { .id = ctrl->id };
 	int ret = 0;
 
-	c.id = ctrl->id;
+	/* Controls can be queried before S_INPUT has built the sensor pipeline. */
+	if (!inst || !sensor || !sensor->ctrl_handler)
+		return -ENODEV;
+
 	if (inst->is_isp_used && inst->is_bayer_raw) {
 		switch (ctrl->id) {
 		case V4L2_CID_EXPOSURE:
@@ -3933,6 +4029,8 @@ static int vin_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 			c.value = inst->is_bayer_raw;
 			break;
 		case V4L2_CID_FLASH_LED_MODE:
+			if (!flash || !flash->ctrl_handler)
+				return -ENODEV;
 			ret = v4l2_g_ctrl(flash->ctrl_handler, &c);
 			break;
 		case V4L2_CID_AUTO_FOCUS_STATUS:
@@ -3941,18 +4039,20 @@ static int vin_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 				sunxi_flash_stop(flash);
 			break;
 		case V4L2_CID_VFLIP:
-			ctrl->val = cap->vinc->vflip;
+			c.value = cap->vinc->vflip;
 			break;
 		case V4L2_CID_HFLIP:
-			ctrl->val = cap->vinc->hflip;
+			c.value = cap->vinc->hflip;
 			break;
 		default:
 			ret = v4l2_g_ctrl(sensor->ctrl_handler, &c);
 			break;
 		}
-		ctrl->val = c.value;
-		if (ret < 0)
+		if (ret < 0) {
 			vin_warn("v4l2 sub device g_ctrl fail!\n");
+			return ret;
+		}
+		ctrl->val = c.value;
 	}
 	return ret;
 }
@@ -4369,6 +4469,31 @@ static const struct v4l2_file_operations vin_fops = {
 	.mmap = vb2_fop_mmap,
 };
 
+static int vin_dqbuf(struct file *file, void *priv, struct v4l2_buffer *b)
+{
+	struct vin_core *vinc = video_drvdata(file);
+	struct vin_frame *frame = &vinc->vid_cap.frame;
+	u32 visible;
+	int ret;
+
+	ret = vb2_ioctl_dqbuf(file, priv, b);
+	if (ret)
+		return ret;
+
+	/* VIN allocates height-aligned DMA storage, but its NV12 UV address is
+	 * immediately after the visible Y rows. Expose the contiguous image
+	 * length while retaining the full DMA allocation and internal payload. */
+	if (frame->fmt.fourcc == V4L2_PIX_FMT_NV12 &&
+	    b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    b->length && b->m.planes) {
+		visible = frame->bytesperline[0] * frame->o_height * 3 / 2;
+		if (b->m.planes[0].bytesused >= visible)
+			b->m.planes[0].bytesused = visible;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops vin_ioctl_ops = {
 	.vidioc_querycap = vidioc_querycap,
 	.vidioc_enum_fmt_vid_cap = vidioc_enum_fmt_vid_cap_mplane,
@@ -4385,7 +4510,7 @@ static const struct v4l2_ioctl_ops vin_ioctl_ops = {
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
-	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_dqbuf = vin_dqbuf,
 	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_enum_input = vidioc_enum_input,
 	.vidioc_g_input = vidioc_g_input,

@@ -18,6 +18,7 @@
 #include <sunxi-sid.h>
 #include <linux/version.h>
 
+#include "thermal_hwmon.h"
 #include "sunxi_thermal.h"
 #if IS_ENABLED(CONFIG_AW_THERMAL_CRITICAL_HANDLER)
 #include "sunxi_critical_handler.h"
@@ -1473,6 +1474,8 @@ static int sunxi_ths_register(struct ths_device *tmdev)
 							     &ths_ops);
 		if (IS_ERR(tmdev->sensor[i].tzd))
 			return PTR_ERR(tmdev->sensor[i].tzd);
+
+		devm_thermal_add_hwmon_sysfs(tmdev->dev, tmdev->sensor[i].tzd);
 	}
 
 	return 0;
@@ -1492,6 +1495,8 @@ static int sunxi_ths_register(struct ths_device *tmdev)
 							&ths_ops);
 		if (IS_ERR(tmdev->sensor[i].tzd))
 			return PTR_ERR(tmdev->sensor[i].tzd);
+
+		devm_thermal_add_hwmon_sysfs(tmdev->dev, tmdev->sensor[i].tzd);
 	}
 
 	return 0;

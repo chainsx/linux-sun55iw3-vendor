@@ -2487,6 +2487,7 @@ static int sunxi_udc_ep_enable(struct usb_ep *_ep,
 	ep->desc = desc;
 	ep->halted = 0;
 	ep->bEndpointAddress = desc->bEndpointAddress;
+	ep->bmAttributes = desc->bmAttributes & USB_ENDPOINT_XFERTYPE_MASK;
 	ep->dma_addr_ext_enable = g_sunxi_udc_io.dma_addr_ext_enable;
 	ep->dma_wordaddr_bypass = g_sunxi_udc_io.dma_wordaddr_bypass;
 
@@ -3556,7 +3557,8 @@ static struct sunxi_udc sunxi_udc = {
 			.ops		= &sunxi_udc_ep_ops,
 			.maxpacket	= SW_UDC_EP_FIFO_SIZE,
 			.maxpacket_limit = SW_UDC_EP_FIFO_SIZE,
-			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK,
+			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK |
+					USB_EP_CAPS_TYPE_INT,
 					USB_EP_CAPS_DIR_IN),
 		},
 		.dev		        = &sunxi_udc,
@@ -3586,7 +3588,8 @@ static struct sunxi_udc sunxi_udc = {
 			.ops		= &sunxi_udc_ep_ops,
 			.maxpacket	= SW_UDC_EP_FIFO_SIZE,
 			.maxpacket_limit = SW_UDC_EP_FIFO_SIZE,
-			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK,
+			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK |
+					USB_EP_CAPS_TYPE_INT,
 					USB_EP_CAPS_DIR_IN),
 		},
 		.dev		        = &sunxi_udc,
@@ -3654,7 +3657,8 @@ static struct sunxi_udc sunxi_udc = {
 			.ops		= &sunxi_udc_ep_ops,
 			.maxpacket	= SW_UDC_EP_FIFO_SIZE,
 			.maxpacket_limit = SW_UDC_EP_FIFO_SIZE,
-			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK,
+			.caps	= USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK |
+					USB_EP_CAPS_TYPE_INT,
 					USB_EP_CAPS_DIR_IN),
 		},
 		.dev		        = &sunxi_udc,

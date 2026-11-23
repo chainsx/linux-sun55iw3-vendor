@@ -1541,6 +1541,11 @@ static int __vin_pipeline_open(struct vin_pipeline *p,
 	if (prepare)
 		vin_md_prepare_pipeline(p, me);
 
+	/* A failed or incomplete media link must not be treated as an open
+	 * pipeline. In particular, close cannot power down an absent sensor. */
+	if (!p->sd[VIN_IND_SENSOR])
+		return -ENOLINK;
+
 	vind = entity_to_vin_mdev(me);
 	if (vind) {
 		if (p->sd[VIN_IND_CAPTURE] && p->sd[VIN_IND_CAPTURE]->entity.graph_obj.mdev)
@@ -1567,8 +1572,9 @@ static int __vin_pipeline_close(struct vin_pipeline *p)
 	struct vin_md *vind;
 	int ret = 0;
 
-	if (WARN_ON(sd == NULL))
-		return -EINVAL;
+	/* A client can close after S_INPUT failed or the media graph changed. */
+	if (!sd)
+		return -ENOLINK;
 
 	if (p->sd[VIN_IND_SENSOR])
 		ret = vin_pipeline_s_power(p, 0);
@@ -1642,10 +1648,21 @@ static int __vin_subdev_set_stream(struct v4l2_subdev *sd, unsigned int idx, int
 #else
 	stream_count = &sd->entity.stream_count;
 #endif
-	if (on && (*stream_count)++ > 0)
-		return 0;
-	else if (!on && (*stream_count == 0 || --(*stream_count) > 0))
-		return 0;
+	/* Count only successful state transitions. A failed sensor STREAMON must
+	 * not be followed by STREAMOFF on a subdev that never started streaming. */
+	if (on) {
+		if (*stream_count > 0) {
+			++*stream_count;
+			return 0;
+		}
+	} else {
+		if (*stream_count == 0)
+			return 0;
+		if (*stream_count > 1) {
+			--*stream_count;
+			return 0;
+		}
+	}
 
 #if defined ISP0_BRIDGE_VALID
 	if (!on && idx == VIN_IND_ISP) {
@@ -1663,7 +1680,12 @@ static int __vin_subdev_set_stream(struct v4l2_subdev *sd, unsigned int idx, int
 	}
 #endif
 
-	return ret != -ENOIOCTLCMD ? ret : 0;
+	if (ret == -ENOIOCTLCMD)
+		ret = 0;
+	if (!ret)
+		*stream_count = on ? 1 : 0;
+
+	return ret;
 }
 
 static int __vin_pipeline_s_stream(struct vin_pipeline *p, int on_idx)
@@ -1696,7 +1718,7 @@ static int __vin_pipeline_s_stream(struct vin_pipeline *p, int on_idx)
 	struct vin_core *vinc = NULL;
 	__maybe_unused struct vin_core *logic_vinc;
 	struct vin_md *vind = NULL;
-	int i, on, ret = 0;
+	int i, on, ret = 0, stream_error;
 	__maybe_unused unsigned long ws_top_clk, ws_isp_clk;
 
 	if (p == NULL) {
@@ -1853,7 +1875,8 @@ static int __vin_pipeline_s_stream(struct vin_pipeline *p, int on_idx)
 			continue;
 		ret = __vin_subdev_set_stream(p->sd[idx], idx, on);
 		if (ret < 0 && ret != -ENODEV) {
-			vin_err("%s error!\n", __func__);
+			if (ret != -ENOLINK && ret != -ENOLCK)
+				vin_err("%s error!\n", __func__);
 			goto error;
 		}
 		usleep_range(100, 120);
@@ -1865,15 +1888,23 @@ static int __vin_pipeline_s_stream(struct vin_pipeline *p, int on_idx)
 
 	return 0;
 error:
+	stream_error = ret;
+	/* The failed subdev did not make a successful transition. */
+	if (on)
+		--i;
 	for (; i >= 0; i--) {
 		unsigned int idx = seq[on_idx][i];
 		if (!p->sd[idx] || !p->sd[idx]->entity.graph_obj.mdev)
 			continue;
 		if (vinc->ptn_cfg.ptn_en && (idx <= VIN_IND_MIPI))
 			continue;
-		ret = __vin_subdev_set_stream(p->sd[idx], idx, !on);
+		__vin_subdev_set_stream(p->sd[idx], idx, !on);
 	}
-	return ret;
+	if (on) {
+		vin_bridge_ch_en(vinc, 0);
+		__vin_pattern_onoff(vind, vinc, 0);
+	}
+	return stream_error;
 }
 
 static const struct vin_pipeline_ops vin_pipe_ops = {
