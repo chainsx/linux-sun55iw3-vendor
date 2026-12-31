@@ -44,4 +44,7 @@ dtb-$(CONFIG_ARCH_SUNXI) += sun50i-h618-orangepi-zero3.dtb
 dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-pro2-linux-aiot.dtb
 dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-ahd-a527.dtb
 dtb-$(CONFIG_ARCH_SUNXI) += sun55i-t527-avaota-a1.dtb
+dtb-$(CONFIG_ARCH_SUNXI) += sun60i-a733-cubie-a7a.dtb
+dtb-$(CONFIG_ARCH_SUNXI) += sun60i-a733-cubie-a7s.dtb
+dtb-$(CONFIG_ARCH_SUNXI) += sun60i-a733-cubie-a7z.dtb
 dtb-$(CONFIG_ARCH_SUNXI) += sun60i-a733-radxa-cubie-a7z.dtb
