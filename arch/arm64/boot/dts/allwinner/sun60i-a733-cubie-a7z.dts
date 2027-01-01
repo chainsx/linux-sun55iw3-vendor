@@ -1888,6 +1888,11 @@
 	status = "okay";
 };
 
+&npu_opp_table_1008 {
+	opp-microvolt-vf0400 = <960000>;
+	opp-microvolt-26m-vf0400 = <960000>;
+};
+
 &addr_mgt {
 	compatible     = "allwinner,sunxi-addr_mgt";
 	type_addr_wifi = <0x0>;
