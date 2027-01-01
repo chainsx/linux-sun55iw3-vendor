@@ -1970,6 +1970,8 @@
 
 &gpu  {
 	gpu-supply = <&reg_dcdc4>;
+	/* Keep the PowerVR driver default aligned with the highest board OPP. */
+	clk_rate = <1008000000>;
 };
 
 &sid {
