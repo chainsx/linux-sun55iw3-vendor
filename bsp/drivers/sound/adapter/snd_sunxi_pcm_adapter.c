@@ -130,6 +130,9 @@ static int sunxi_pcm_adpt_copy(struct snd_soc_component *component,
 
 struct snd_soc_component_driver sunxi_soc_platform = {
 	.name		= SUNXI_DMAENGINE_PCM_DRV_NAME,
+#ifdef CONFIG_DEBUG_FS
+	.debugfs_prefix	= "pcm",
+#endif
 	.probe		= sunxi_pcm_adpt_probe,
 	.remove		= sunxi_pcm_adpt_remove,
 	.pcm_construct	= sunxi_pcm_adpt_construct,

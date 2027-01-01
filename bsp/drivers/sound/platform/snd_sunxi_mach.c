@@ -509,10 +509,8 @@ static int simple_parse_of(struct asoc_simple_priv *priv)
 
 	/* For single DAI link & old style of DT node */
 	ret = simple_dai_link_of(top_np, priv);
-	if (ret < 0) {
-		SND_LOG_ERR("simple_dai_link_of failed\n");
-		return ret;
-	}
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to parse DAI link\n");
 
 	ret = asoc_simple_parse_card_name(card, PREFIX);
 	if (ret < 0) {
