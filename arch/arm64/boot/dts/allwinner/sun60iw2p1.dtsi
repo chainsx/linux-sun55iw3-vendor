@@ -3784,11 +3784,11 @@
 						reg = <2>;
 						remote-endpoint = <&tcon2_in_disp0>;
 					};
-					disp0_out_tcon3: endpoint@3 {
+					disp0_out_tcon3: endpoint@4 {
 						reg = <4>;
 						remote-endpoint = <&tcon3_in_disp0>;
 					};
-					disp0_out_tcon4: endpoint@4 {
+					disp0_out_tcon4: endpoint@5 {
 						reg = <5>;
 						remote-endpoint = <&tcon4_in_disp0>;
 					};
@@ -3809,11 +3809,11 @@
 						reg = <2>;
 						remote-endpoint = <&tcon2_in_disp1>;
 					};
-					disp1_out_tcon3: endpoint@3 {
+					disp1_out_tcon3: endpoint@4 {
 						reg = <4>;
 						remote-endpoint = <&tcon3_in_disp1>;
 					};
-					disp1_out_tcon4: endpoint@4 {
+					disp1_out_tcon4: endpoint@5 {
 						reg = <5>;
 						remote-endpoint = <&tcon4_in_disp1>;
 					};
@@ -4073,11 +4073,11 @@
 					reg = <0>;
 					#address-cells = <1>;
 					#size-cells = <0>;
-					dsi1_in_tcon1: endpoint@1 {
+					dsi1_in_tcon1: endpoint@0 {
 						reg = <0>;
 						remote-endpoint = <&tcon1_out_dsi1>;
 					};
-					dsi1_in_tcon0: endpoint@0 {
+					dsi1_in_tcon0: endpoint@1 {
 						reg = <1>;
 						remote-endpoint = <&tcon0_out_dsi1>;
 					};
@@ -4126,9 +4126,8 @@
 				};
 			};
 		};
-		rgb1: rgb1@0001000 {
+		rgb1: rgb1 {
 			compatible = "allwinner,rgb1";
-			reg = <0>;
 			status = "disabled";
 			ports {
 				#address-cells = <1>;

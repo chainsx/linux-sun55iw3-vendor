@@ -1291,7 +1291,9 @@ static int sunxi_gpadc_dts_parse(struct sunxi_gpadc *chip)
 	}
 
 	if (of_property_read_u32(np, "gpadc_sample_rate", &chip->gpadc_sample_rate)) {
+#if !IS_ENABLED(CONFIG_ARCH_SUN60IW2)
 		sunxi_warn(chip->dev, "warn: sample rate not set\n");
+#endif
 		chip->gpadc_sample_rate = DEFAULT_SR;
 	}
 	if (chip->gpadc_sample_rate < MIN_SR || chip->gpadc_sample_rate > MAX_SR)

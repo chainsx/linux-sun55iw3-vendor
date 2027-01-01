@@ -59,46 +59,28 @@ gceSTATUS npu_clk_init(void);
 /* Get SID DVFS */
 static int match_vf_table(u32 combi, u32 *index)
 {
-	struct device_node *np = NULL;
-	int nsels, ret, i;
-	u32 tmp;
+	struct device_node *np;
+	const __be32 *table;
+	int len, i, ret = -EINVAL;
 
 	np = of_find_node_by_name(NULL, "vf_mapping_table");
-	if (!np) {
-		pr_err("Unable to find node\n");
-		return -EINVAL;
-	}
+	if (!np)
+		return -ENOENT;
 
-	if (!of_get_property(np, "table", &nsels))
-		return -EINVAL;
+	table = of_get_property(np, "table", &len);
+	if (!table || len % (2 * sizeof(*table)))
+		goto out;
 
-	nsels /= sizeof(u32);
-	if (!nsels) {
-		pr_err("invalid table property size\n");
-		return -EINVAL;
-	}
-
-	for (i = 0; i < nsels / 2; i++) {
-		ret = of_property_read_u32_index(np, "table", i * 2, &tmp);
-		if (ret) {
-			pr_err("could not retrieve table property: %d\n", ret);
-			return ret;
-		}
-
-		if (tmp == combi) {
-			ret = of_property_read_u32_index(np, "table", i * 2 + 1, &tmp);
-			if (ret) {
-				pr_err("could not retrieve table property: %d\n", ret);
-				return ret;
-			}
-			*index = tmp;
+	for (i = 0; i < len / sizeof(*table); i += 2) {
+		if (be32_to_cpu(table[i]) == combi) {
+			*index = be32_to_cpu(table[i + 1]);
+			ret = 0;
 			break;
 		}
 	}
-	if (i == nsels / 2)
-		pr_notice("%s %d, could not match vf table, i:%d", __func__, __LINE__, i);
-
-	return 0;
+out:
+	of_node_put(np);
+	return ret;
 }
 #endif
 
@@ -152,16 +134,16 @@ static u32 get_dcxo_clk_source(void)
 
 static void get_vf_index(void)
 {
-	// u32 dvfs;
+	u32 dvfs = 0;
 
+#if IS_ENABLED(CONFIG_ARCH_SUN60IW2)
+	if (sunxi_get_soc_dvfs(&dvfs))
+		dvfs = 0;
+	aw_driver.vf_index = 0;
+#else
 	aw_driver.vf_index = 0x0100;
-
-	// if (sunxi_get_soc_dvfs(&dvfs))
-	// 	printk("failed to get soc dvfs, use default vf table\n");
-
-	match_vf_table(0, &aw_driver.vf_index);
-
-	printk("current dvfs: %x, vf index: %x\n", 0, aw_driver.vf_index);
+#endif
+	match_vf_table(dvfs, &aw_driver.vf_index);
 }
 
 #define DCXO_CLK_26M    (26000000)
@@ -174,7 +156,6 @@ static int get_npu_clk_vol(unsigned int vf_index, int npu_vf, int *npu_vol, uint
 	int opp_vol = 0;
 	uint64_t opp_hz = 0;
 	int err;
-	char temp[40], opp_temp[40];
 
 	char microvolt[MAX_NAME_LEN] =  {0};
 	char opp_freq[MAX_NAME_LEN] = {0};
@@ -183,7 +164,8 @@ static int get_npu_clk_vol(unsigned int vf_index, int npu_vf, int *npu_vol, uint
 	if (vf_index > 0xFFFF)
 		vf_index = 0;
 
-#if !IS_ENABLED(CONFIG_ARCH_SUN55IW6)
+	/* A733 maps bin zero to the valid VF0000 table. */
+#if !IS_ENABLED(CONFIG_ARCH_SUN55IW6) && !IS_ENABLED(CONFIG_ARCH_SUN60IW2)
 	if (vf_index == 0) {
 		vf_index = 0x0100;
 		pr_notice("DVFS Get Fail, use default VF0100!");
@@ -193,6 +175,8 @@ static int get_npu_clk_vol(unsigned int vf_index, int npu_vf, int *npu_vol, uint
 	pr_notice("NPU Use VF%04x, use freq %d\n", vf_index, npu_vf);
 
 	npu_table_node = of_find_node_by_name(NULL, "npu-opp-table");
+	if (!npu_table_node)
+		return -ENOENT;
 
 #if IS_ENABLED(CONFIG_ARCH_SUN60IW2)
 	clock_rate = get_dcxo_clk_source();
@@ -205,7 +189,10 @@ static int get_npu_clk_vol(unsigned int vf_index, int npu_vf, int *npu_vol, uint
 
 	snprintf(opp_freq, MAX_NAME_LEN, "opp-%d", npu_vf);
 
-	opp_node = of_find_node_by_name(npu_table_node, opp_freq);
+	opp_node = of_get_child_by_name(npu_table_node, opp_freq);
+	of_node_put(npu_table_node);
+	if (!opp_node)
+		return -ENOENT;
 
 	err = of_property_read_u64_index(opp_node, "opp-hz", 0, &opp_hz);
 	if (err != 0) {
@@ -216,6 +203,7 @@ static int get_npu_clk_vol(unsigned int vf_index, int npu_vf, int *npu_vol, uint
 	}
 
 	err = of_property_read_u32_index(opp_node, microvolt, 0, &opp_vol);
+	of_node_put(opp_node);
 	if (err != 0)
 		pr_notice("Get NPU VOL FAIL!\n");
 	*npu_clk = opp_hz;
@@ -303,8 +291,11 @@ gceSTATUS _AdjustParam(IN gcsPLATFORM *Platform, OUT gcsMODULE_PARAMETERS *Args)
 	}
 
 	aw_driver.regulator = regulator_get(dev, "npu");
-	if (IS_ERR(aw_driver.regulator))
-		pr_notice("Don`t Set NPU regulator!\n");
+	if (IS_ERR(aw_driver.regulator)) {
+		ret = PTR_ERR(aw_driver.regulator);
+		aw_driver.regulator = NULL;
+		return dev_err_probe(dev, ret, "Cannot get NPU supply\n");
+	}
 
 	/* Get NPU VF */
 	ret = of_property_read_u32(pdev->dev.of_node, "npu-vf", &npu_vf);
@@ -382,19 +373,19 @@ gceSTATUS _AdjustParam(IN gcsPLATFORM *Platform, OUT gcsMODULE_PARAMETERS *Args)
 	aw_driver.ahb_gate = of_clk_get_by_name(pdev->dev.of_node, "clk_ahb_gate");
 	if (IS_ERR_OR_NULL(aw_driver.ahb_gate))
 		pr_notice("NPU AHB GATE NULL\n");
-#endif
-
+#else
 	aw_driver.aclk = of_clk_get_by_name(pdev->dev.of_node, "npu-aclk");
 	if (IS_ERR_OR_NULL(aw_driver.aclk))
 		pr_notice("NPU AXI CLK NULL\n");
 	aw_driver.hclk = of_clk_get_by_name(pdev->dev.of_node, "npu-hclk");
-	if (IS_ERR_OR_NULL(aw_driver.aclk))
+	if (IS_ERR_OR_NULL(aw_driver.hclk))
 		pr_notice("NPU AHB CLK NULL\n");
 
 	/*sun55iw6 use*/
 	aw_driver.tzma = of_clk_get_by_name(pdev->dev.of_node, "clk_tzma");
 	if (IS_ERR_OR_NULL(aw_driver.tzma))
 		pr_notice("NPU TZMA CLK NULL\n");
+#endif
 	aw_driver.bus = of_clk_get_by_name(pdev->dev.of_node, "clk_bus");
 	if (IS_ERR_OR_NULL(aw_driver.bus))
 		pr_notice("NPU BUS CLK NULL\n");
@@ -692,12 +683,11 @@ int gckPLATFORM_Terminate(struct _gcsPLATFORM *platform)
 	struct platform_device *pdev = platform->device;
 	struct device *dev = &(pdev->dev);
 	if (dev != NULL) {
-		if (aw_driver.vol) {
+		if (aw_driver.vol)
 			npu_regulator_disable();
-			if (aw_driver.regulator) {
-				regulator_put(aw_driver.regulator);
-				aw_driver.regulator = NULL;
-			}
+		if (aw_driver.regulator) {
+			regulator_put(aw_driver.regulator);
+			aw_driver.regulator = NULL;
 		}
 		printk("%s %d SUCCESS\n", __func__, __LINE__);
 		#if IS_ENABLED(CONFIG_AW_PM_DOMAINS)

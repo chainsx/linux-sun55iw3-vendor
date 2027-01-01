@@ -1744,6 +1744,8 @@
 };
 
 &dsi0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
 	status = "disabled";
 	pinctrl-0 = <&dsi0_4lane_pins_a>;
 	pinctrl-1 = <&dsi0_4lane_pins_b>;
@@ -1761,7 +1763,12 @@
 		status = "okay";
 		reg = <0>;
 		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
 			panel_in: port@0 {
+				#address-cells = <1>;
+				#size-cells = <0>;
 				reg = <0>;
 				panel_input: endpoint@0 {
 					reg = <0>;
@@ -2171,6 +2178,7 @@
 };
 
 &gpadc0 {
+	gpadc_sample_rate = <1000>;
     channel_num = <8>;
 	gpadc_mode_select = <0x2>;
     channel_select = <0xff>;

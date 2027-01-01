@@ -1778,12 +1778,14 @@ static struct resource axp8191_pek_resources[] = {
 	DEFINE_RES_IRQ_NAMED(AXP8191_IRQ_POKPIEN, "PEK_DBR"),
 };
 
+#if IS_ENABLED(CONFIG_AW_AXP8191_TEMP_CTRL)
 static struct resource axp8191_temp_ctrl_resources[] = {
 	DEFINE_RES_IRQ_NAMED(AXP8191_IRQ_PCBUT, "ts_pcb_under"),
 	DEFINE_RES_IRQ_NAMED(AXP8191_IRQ_QTUT, "quit_ts_pcb_under"),
 	DEFINE_RES_IRQ_NAMED(AXP8191_IRQ_PCBOT, "ts_pcb_over"),
 	DEFINE_RES_IRQ_NAMED(AXP8191_IRQ_QTOT, "quit_ts_pcb_over"),
 };
+#endif
 
 static struct resource axp2202_bat_power_supply_resources[] = {
 	DEFINE_RES_IRQ_NAMED(AXP2202_IRQ_SOCWL1, "soc_drop_w1"),
@@ -3152,6 +3154,7 @@ static struct mfd_cell axp8191_cells[] = {
 		.num_resources = ARRAY_SIZE(axp8191_pek_resources),
 
 	},
+#if IS_ENABLED(CONFIG_AW_AXP8191_TEMP_CTRL)
 	{
 		.name = "axp8191-temp-ctrl",
 		.of_compatible = "x-powers,axp8191-temp-ctrl",
@@ -3159,6 +3162,8 @@ static struct mfd_cell axp8191_cells[] = {
 		.num_resources = ARRAY_SIZE(axp8191_temp_ctrl_resources),
 
 	},
+#endif
+#if IS_ENABLED(CONFIG_REGULATOR_VIRTUAL_CONSUMER)
 	{
 		.of_compatible = "xpower-vregulator,dcdc1",
 		.name = "reg-virt-consumer",
@@ -3443,6 +3448,7 @@ static struct mfd_cell axp8191_cells[] = {
 		.platform_data = AXP8191_DC1SW2,
 		.pdata_size = sizeof(AXP8191_DC1SW2),
 	},
+#endif
 };
 
 #define AXP515_DRIVEVBUS "drivevbus"

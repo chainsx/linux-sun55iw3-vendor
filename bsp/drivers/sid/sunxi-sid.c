@@ -605,6 +605,18 @@ static unsigned int sunxi_sid_from_dvfs2(u32 *dvfs)
 {
 	int ret;
 	u32 dvfs2_bak = 0, dvfs2_ori = 0;
+	struct device_node *sid, *region;
+
+	/* Some SoCs only describe the first DVFS region. */
+	sid = of_find_compatible_node(NULL, NULL, EFUSE_SID_BASE);
+	if (!sid)
+		return -ENODEV;
+	region = of_get_child_by_name(sid, "dvfs2_ori");
+	of_node_put(sid);
+	if (!region)
+		return -ENOENT;
+	of_node_put(region);
+
 	ret = sunxi_sid_sram_read32("dvfs2_ori", &dvfs2_ori);
 	if (ret) {
 		sunxi_debug(NULL, "get dvfs2_ori sid fail\n");

@@ -691,7 +691,10 @@ u32 determine_dcxo_clk_source(void)
 {
 	struct clk *dcxo_rate;
 	u32 clock_rate;
-	dcxo_rate = clk_get(NULL, "dcxo24M");
+
+	/* The A733 RTC mux selects the active crystal. */
+	dcxo_rate = clk_get(NULL, IS_ENABLED(CONFIG_ARCH_SUN60IW2) ?
+			    "dcxo" : "dcxo24M");
 	if (IS_ERR(dcxo_rate)) {
 		sunxi_err(NULL, "failed to get dcxo clock source\n");
 		return 0;
@@ -711,7 +714,7 @@ EXPORT_SYMBOL_GPL(determine_dcxo_clk_source);
 #define DCXO_CLK_26M     (26000000)
 static void sun60iw2_nvmem_xlate(u32 *versions, char *name)
 {
-	u32 dvfs;
+	u32 dvfs = 0;
 	u32 index = 0x0100;
 	u32 clock_rate;
 

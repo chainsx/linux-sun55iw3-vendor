@@ -235,13 +235,13 @@
 	"", "", "", "";
 
 	uart0_pins_active: uart0_pins@0 {
-		pins = "", "";
+		pins = "PB9", "PB10";
 		function = "uart0";
 		drive-strength = <10>;
 	};
 
 	uart0_pins_sleep: uart0_pins@1 {
-		pins = "", "";
+		pins = "PB9", "PB10";
 		function = "gpio_in";
 		drive-strength = <10>;
 	};
@@ -918,29 +918,18 @@
 	};
 };
 
+/* The A7Z uses USB Wi-Fi and UFS storage. */
+&sdc1 {
+	status = "disabled";
+};
+
 &sdc2 {
-	non-removable;
-	bus-width = <8>;
-	mmc-ddr-1_8v;
-	mmc-hs200-1_8v;
-	mmc-hs400-1_8v;
-	no-sdio;
-	no-sd;
-	ctl-spec-caps = <0x328>;
-	cap-mmc-highspeed;
-	sunxi-power-save-mode;
-	sunxi-dis-signal-vol-sw;
-	mmc-bootpart-noacc;
-	/*cap-hsq;*/
-	cqe-on;
-	ctl-cmdq-md = <0x2>;
-	max-frequency = <200000000>;
-	/*vmmc-supply = <&reg_cldo3>;*/
-	/*emmc io vol 3.3v*/
-	/*vqmmc-supply = <&reg_aldo1>;*/
-	/*emmc io vol 1.8v*/
-	/*vqmmc-supply = <&reg_cldo1>;*/
-	status = "okay";
+	status = "disabled";
+};
+
+/* The Cubie boot package supplies BL31 without a secure payload. */
+&{/firmware/optee} {
+	status = "disabled";
 };
 
 &sdc0 {
@@ -1894,6 +1883,8 @@
 
 &npu {
 	npu-supply = <&reg_dcdc2>;
+	/* Firmware controls the shared system rail. */
+	npu-setvol = <0>;
 	status = "okay";
 };
 
@@ -1969,6 +1960,7 @@
 };
 
 &gpadc0 {
+	gpadc_sample_rate = <1000>;
 	channel_num = <8>;
 	channel_select = <0x0f>;
 	channel_data_select = <0x0>;
